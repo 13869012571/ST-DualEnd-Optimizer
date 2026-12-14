@@ -128,6 +128,7 @@ export class ChatDomVirtualizer {
     let coldCnt = 0;
     let iframeCnt = 0;
     const coldFloors = [];
+    const hotFloors = [];
 
     for (let i = 0; i < total; i++) {
       const floor = /** @type {HTMLElement} */ (floors[i]);
@@ -165,6 +166,7 @@ export class ChatDomVirtualizer {
         coldFloors.push(floor);
       } else {
         floor.classList.remove(COLD_FLOOR_CLASS);
+        hotFloors.push(floor);
       }
 
       // 2. Conflict-aware old-floor visual fold (yields automatically when third-party `hide` is installed)
@@ -196,6 +198,7 @@ export class ChatDomVirtualizer {
     this.coldFloorCount = coldCnt;
     this.liveIframeCount = iframeCnt;
     this._loadGovernor?.optimizeColdFloorImages(coldFloors);
+    this._loadGovernor?.optimizeHotFloorImages(hotFloors);
   }
 
   /**

@@ -25,7 +25,20 @@ import {
   isShowMoreStrictlyInViewport,
   restoreHostPresetValuesInMemory,
 } from '../src/fast-load-governor.js';
-import { NetworkSaveOptimizer, fastFingerprint, gzipStringNative } from '../src/network-optimizer.js';
+import {
+  NetworkSaveOptimizer,
+  buildReadCacheSpec,
+  fastFingerprint,
+  gzipStringNative,
+} from '../src/network-optimizer.js';
+import {
+  SmartIframeAccelerator,
+  analyzeMessageBodyFeatures,
+  discoverLocalHostAssets,
+  isTavernHelperMessageSrcdoc,
+  transformTavernHelperMessageSrcdoc,
+} from '../src/iframe-accelerator.js';
+import { CardClickPrefetcher } from '../src/card-prefetcher.js';
 import { bindSingletonMessageFormatterHook } from '../src/stream-gpu-stabilizer.js';
 import { extractEntryGroupPrefix, indexWorldEntriesFast } from '../src/worldbook-inspector.js';
 
@@ -477,7 +490,387 @@ async function runTests() {
   assert.equal(globalThis.STDualEndBridge, undefined, 'disableExtension during bootRuntime await must leave zero globals');
   delete globalThis.SillyTavern;
 
-  console.log(`ALL_V1_2_TESTS_PASSED (10 suites | 5000 lorebook entries in ${elapsedMs.toFixed(2)}ms | gzip ${gz.rawBytes}B -> ${gz.gzipBytes}B)`);
+  // 11. v1.3.0 SmartIframeAccelerator suite (P0 full local jQuery blob, nested </head> preservation, base64 scrub, P2 fa-regular & stack-safe prototype restore & [src] guard)
+  const makeJsrMessageSrcdoc = (innerBody) => `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>*,*::before,*::after{box-sizing:border-box;}</style>
+<link rel="stylesheet" href="https://testingcf.jsdelivr.net/npm/@fortawesome/fontawesome-free/css/all.min.css" />
+<script src="/scripts/extensions/third-party/JS-Slash-Runner/lib/tailwindcss.min.js"></script>
+<script src="https://testingcf.jsdelivr.net/npm/jquery/dist/jquery.min.js"></script>
+<script src="https://testingcf.jsdelivr.net/npm/jquery-ui/dist/jquery-ui.min.js"></script>
+<link rel="stylesheet" href="https://testingcf.jsdelivr.net/npm/jquery-ui/themes/base/theme.min.css" />
+<script src="https://testingcf.jsdelivr.net/npm/jquery-ui-touch-punch"></script>
+<script src="https://testingcf.jsdelivr.net/npm/vue/dist/vue.runtime.global.prod.min.js"></script>
+<script src="https://testingcf.jsdelivr.net/npm/vue-router/dist/vue-router.global.prod.min.js"></script>
+<script src="blob:http://127.0.0.1:8000/predefine-1"></script>
+<script src="https://testingcf.jsdelivr.net/gh/N0VI028/JS-Slash-Runner/src/iframe/node_modules/log.js"></script>
+<script src="blob:http://127.0.0.1:8000/adjust-viewport-1"></script>
+<script src="blob:http://127.0.0.1:8000/adjust-height-1"></script>
+</head>
+<body>
+${innerBody}
+</body>
+</html>`;
+
+  // 11a. Nested `<!doctype html><html><head>...</head>` + giant base64 image containing random "Vue" & "p-2" substrings
+  const nestedVanillaStatusHtml = `<!doctype html><html lang="zh-CN"><head><style>.panel{color:#fff}</style></head><body><img src="data:image/png;base64,sVue99p-2XmxlonUfK3urJgEf7OetcJdW91pc0"/><div id="f-gongfa-rank" class="panel">状态栏</div><script>window.parent.postMessage('ok','*');</script></body></html>`;
+  const rawStatusSrcdoc = makeJsrMessageSrcdoc(nestedVanillaStatusHtml);
+  assert.equal(isTavernHelperMessageSrcdoc(rawStatusSrcdoc), true);
+
+  const featsVanilla = analyzeMessageBodyFeatures(nestedVanillaStatusHtml);
+  assert.equal(featsVanilla.needsTailwind, false, 'Base64 gibberish must not trigger Tailwind');
+  assert.equal(featsVanilla.needsVue, false, 'Base64 gibberish must not trigger Vue');
+  assert.equal(featsVanilla.needsFontAwesome, false, 'id="f-gongfa-rank" must not trigger FontAwesome');
+  assert.equal(featsVanilla.needsJqueryUi, false);
+
+  const mockAssets = {
+    jqueryReplacementUrl: 'blob:http://127.0.0.1:8000/local-jquery-full',
+    logBlobUrl: 'blob:http://127.0.0.1:8000/local-th-log',
+    jqueryUiUrl: 'http://127.0.0.1:8000/sub/lib/jquery-ui.min.js',
+    jqueryUiCssUrl: 'http://127.0.0.1:8000/sub/css/jquery-ui.min.css',
+    touchPunchUrl: 'http://127.0.0.1:8000/sub/lib/jquery.ui.touch-punch.min.js',
+    fontAwesomeCssUrls: [
+      'http://127.0.0.1:8000/sub/css/fontawesome.min.css',
+      'http://127.0.0.1:8000/sub/css/solid.min.css',
+      'http://127.0.0.1:8000/sub/css/brands.min.css',
+    ],
+    hasCompleteLocalFa: true,
+  };
+
+  const txVanilla = transformTavernHelperMessageSrcdoc(rawStatusSrcdoc, mockAssets);
+  assert.equal(txVanilla.changed, true);
+  assert.equal(txVanilla.strippedTailwind, true);
+  assert.equal(txVanilla.cdnRemovedCount, 8, 'All 8 testingcf.jsdelivr.net tags removed or localized to blob:');
+  assert.equal(txVanilla.html.includes('testingcf.jsdelivr.net'), false, 'ZERO cross-border CDN URLs remain');
+  assert.equal(txVanilla.html.includes('tailwindcss.min.js'), false, '254KB Tailwind JIT compiler stripped');
+  assert.equal(txVanilla.html.includes('blob:http://127.0.0.1:8000/local-jquery-full'), true, '[P0] Full real jQuery blob injected for adjust_viewport.js $.css()');
+  assert.equal(txVanilla.html.includes('blob:http://127.0.0.1:8000/local-th-log'), true);
+  assert.equal(txVanilla.html.includes(nestedVanillaStatusHtml), true, 'Nested user <head>/<body> preserved byte-for-byte');
+
+  // 11b. `[P2]` FontAwesome solid-only localizes to ST 3-pack, while `fa-regular` / `far` preserves CDN `all.min.css`!
+  const txFaSolid = transformTavernHelperMessageSrcdoc(
+    makeJsrMessageSrcdoc('<style>.x{}</style><i class="fa-solid fa-star"></i>'),
+    mockAssets
+  );
+  assert.equal(txFaSolid.html.includes('http://127.0.0.1:8000/sub/css/solid.min.css'), true);
+  assert.equal(txFaSolid.html.includes('testingcf.jsdelivr.net'), false);
+
+  const txFaRegular = transformTavernHelperMessageSrcdoc(
+    makeJsrMessageSrcdoc('<style>.x{}</style><i class="fa-regular fa-bell"></i>'),
+    mockAssets
+  );
+  assert.equal(
+    txFaRegular.html.includes('testingcf.jsdelivr.net/npm/@fortawesome/fontawesome-free/css/all.min.css'),
+    true,
+    '[P2] fa-regular must preserve full CDN all.min.css because host lacks regular.min.css'
+  );
+
+  // 11c. Card using Tailwind + Vue + jQuery-UI keeps Tailwind & Vue and localizes jQuery-UI
+  const txRich = transformTavernHelperMessageSrcdoc(
+    makeJsrMessageSrcdoc('<div id="app" class="flex flex-col items-center px-4 rounded-xl" v-if="ready"></div><script>Vue.createApp({});$("#x").draggable();</script>'),
+    mockAssets
+  );
+  assert.equal(txRich.strippedTailwind, false, 'Real Tailwind classes keep tailwindcss.min.js');
+  assert.equal(txRich.html.includes('vue.runtime.global.prod.min.js'), true, 'Real Vue app keeps Vue runtime');
+  assert.equal(txRich.html.includes('http://127.0.0.1:8000/sub/lib/jquery-ui.min.js'), true, 'jQuery-UI localized to host subpath');
+
+  // 11d. Background `TH-script--*` module iframe (lacks tailwindcss.min.js) is NEVER touched
+  const bgScriptHtml = `<!DOCTYPE html><html><head><script src="https://testingcf.jsdelivr.net/npm/vue/dist/vue.runtime.global.prod.min.js"></script><script src="https://testingcf.jsdelivr.net/gh/N0VI028/JS-Slash-Runner/src/iframe/node_modules/log.js"></script></head><body><script type="module">console.log(1)</script></body></html>`;
+  assert.equal(isTavernHelperMessageSrcdoc(bgScriptHtml), false);
+  assert.equal(transformTavernHelperMessageSrcdoc(bgScriptHtml, mockAssets).changed, false);
+
+  // 11e. `discoverLocalHostAssets`, `[src]` guard, and stack-safe `HTMLIFrameElement.prototype` teardown
+  const mockParentDoc = {
+    querySelectorAll(sel) {
+      if (sel === 'script[src]') {
+        return [
+          { src: 'https://cloud.example.com/st/lib/jquery-3.5.1.min.js' },
+          { src: 'https://cloud.example.com/st/lib/jquery-ui.min.js' },
+          { src: 'https://cloud.example.com/st/lib/jquery.ui.touch-punch.min.js' },
+        ];
+      }
+      if (sel === 'link[rel="stylesheet"][href]') {
+        return [
+          { href: 'https://cloud.example.com/st/css/fontawesome.min.css' },
+          { href: 'https://cloud.example.com/st/css/solid.min.css' },
+          { href: 'https://cloud.example.com/st/css/brands.min.css' },
+          { href: 'https://cloud.example.com/st/css/jquery-ui.min.css' },
+        ];
+      }
+      return [];
+    },
+  };
+  const disc = discoverLocalHostAssets(/** @type {any} */ (mockParentDoc));
+  assert.equal(disc.jqueryUrl, 'https://cloud.example.com/st/lib/jquery-3.5.1.min.js');
+  assert.equal(disc.hasCompleteLocalFa, true);
+
+  let storedSrcdoc = '';
+  const fakeIframeProto = {
+    setAttribute(name, value) {
+      if (name === 'srcdoc') storedSrcdoc = value;
+    },
+  };
+  Object.defineProperty(fakeIframeProto, 'srcdoc', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      return this._val || '';
+    },
+    set(v) {
+      this._val = v;
+      storedSrcdoc = v;
+    },
+  });
+
+  const createdBlobs = [];
+  const fakeUrlApi = {
+    createObjectURL() {
+      const u = `blob:mock/${createdBlobs.length + 1}`;
+      createdBlobs.push(u);
+      return u;
+    },
+    revokeObjectURL() {},
+  };
+
+  const ifrAccel = new SmartIframeAccelerator(
+    () => ({ enabled: true, enableIframeAccelerator: true }),
+    {
+      iframeProto: fakeIframeProto,
+      doc: /** @type {any} */ (mockParentDoc),
+      fetchFn: async () => new Response('/* fake full jquery */' + 'x'.repeat(1500), { status: 200 }),
+      urlApi: /** @type {any} */ (fakeUrlApi),
+    }
+  );
+  const ifrCleanup = new CleanupRegistry();
+  ifrAccel.install(ifrCleanup);
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Normal message iframe transforms cleanly
+  const msgIframe = Object.create(fakeIframeProto);
+  msgIframe.hasAttribute = () => false;
+  msgIframe.srcdoc = rawStatusSrcdoc;
+  assert.equal(storedSrcdoc.includes('testingcf.jsdelivr.net'), false);
+  assert.equal(ifrAccel.stats.acceleratedFrames, 1);
+
+  // `[P2]` Iframe with `[src]` (`use_blob_url` active) is skipped untouched
+  const blobSrcIframe = Object.create(fakeIframeProto);
+  blobSrcIframe.hasAttribute = (k) => k === 'src';
+  blobSrcIframe.srcdoc = rawStatusSrcdoc;
+  assert.equal(storedSrcdoc.includes('testingcf.jsdelivr.net'), true, 'Iframe with [src] must not be rewritten');
+
+  // Outer extension wrapping `srcdoc` setter after us must survive `uninstall()` via `_active = false` bypass
+  const descAfterUs = Object.getOwnPropertyDescriptor(fakeIframeProto, 'srcdoc');
+  let outerSetterCalls = 0;
+  Object.defineProperty(fakeIframeProto, 'srcdoc', {
+    configurable: true,
+    enumerable: true,
+    get: descAfterUs.get,
+    set(v) {
+      outerSetterCalls += 1;
+      return descAfterUs.set.call(this, v);
+    },
+  });
+  ifrCleanup.runAll();
+  msgIframe.srcdoc = rawStatusSrcdoc;
+  assert.equal(outerSetterCalls, 1, 'Outer srcdoc wrapper preserved intact on teardown');
+  assert.equal(storedSrcdoc, rawStatusSrcdoc, 'Teardown bypassed transformation cleanly');
+
+  // 12. v1.3.0 CardClickPrefetcher & Read Single-Flight / Top-of-Fetch Write Invalidation suite (`[P1-2]`)
+  // 12a. Normalized `buildReadCacheSpec` strips `ch_name` & `.jsonl` (`DOMPurify.sanitize` resilience)
+  const specA = buildReadCacheSpec(
+    '/api/chats/get',
+    JSON.stringify({ ch_name: '<b>RawName</b>', file_name: 'chat1.jsonl', avatar_url: 'hero.png' })
+  );
+  const specB = buildReadCacheSpec(
+    '/api/chats/get',
+    JSON.stringify({ ch_name: 'RawName', file_name: 'chat1', avatar_url: 'hero.png' })
+  );
+  assert.equal(specA.key, specB.key, 'chats/get cache key must be immune to DOMPurify ch_name sanitization and .jsonl suffix');
+
+  // 12b. Top-of-fetch write invalidation across `FormData` (`/api/characters/edit`), `Uint8Array` (`/api/chats/save`),
+  //      `invalidationEpoch` mid-flight discard, `/api/worldinfo/get` Single-Flight, mouse-only guards & mobile waterfall collapse
+  const readHitsOnServer = { char: 0, chat: 0, wi: 0, editFormData: 0, saveBinary: 0 };
+  let releaseWiFlight = null;
+  const wiGate = new Promise((r) => {
+    releaseWiFlight = r;
+  });
+
+  const prefetchMockHost = {
+    fetch: async (input, init) => {
+      const u = typeof input === 'string' ? input : input.url;
+      if (u === '/api/characters/edit') {
+        readHitsOnServer.editFormData += 1;
+        return new Response('{}', { status: 200 });
+      }
+      if (u === '/api/chats/save') {
+        readHitsOnServer.saveBinary += 1;
+        return new Response('{}', { status: 200 });
+      }
+      if (u === '/api/characters/get') {
+        readHitsOnServer.char += 1;
+        return new Response(JSON.stringify({ name: '斗破苍穹', avatar: 'dp.png', chat: 'dp-chat-1', shallow: false }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (u === '/api/chats/get') {
+        readHitsOnServer.chat += 1;
+        return new Response(JSON.stringify([{ chat_metadata: {} }, { mes: 'hello' }]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (u === '/api/worldinfo/get') {
+        readHitsOnServer.wi += 1;
+        await wiGate;
+        return new Response(JSON.stringify({ entries: { 0: { uid: 0, content: 'ok' } } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 200 });
+    },
+  };
+
+  const readOpt = new NetworkSaveOptimizer(
+    () => ({ enabled: true, enableCardPrefetch: true, enableNetworkGzip: false, enableSettingsDedupe: false }),
+    () => prefetchMockHost
+  );
+  const readCleanup = new CleanupRegistry();
+  readOpt.install(readCleanup);
+
+  const mockCharacters = [
+    {
+      name: '斗破苍穹',
+      avatar: 'dp.png',
+      chat: 'dp-chat-1',
+      shallow: true,
+      date_last_chat: 100,
+      data: { extensions: { world: '斗破苍穹' } },
+    },
+    {
+      name: '空聊天新卡',
+      avatar: 'fresh.png',
+      chat: '',
+      shallow: true,
+      date_last_chat: 0,
+      data: { extensions: { world: '已删世界书' } },
+    },
+  ];
+
+  const domHandlers = new Map();
+  const mockPrefetchDoc = {
+    visibilityState: 'visible',
+    addEventListener(type, fn) {
+      domHandlers.set(type, fn);
+    },
+    removeEventListener(type) {
+      domHandlers.delete(type);
+    },
+  };
+
+  const prefetcher = new CardClickPrefetcher(
+    () => ({ enabled: true, enableCardPrefetch: true }),
+    () => ({
+      characters: mockCharacters,
+      getRequestHeaders: () => ({ 'Content-Type': 'application/json', 'X-CSRF-Token': 't1' }),
+      getWorldInfoNames: () => ['斗破苍穹'],
+      loadWorldInfo: (name) =>
+        prefetchMockHost.fetch('/api/worldinfo/get', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name }),
+        }),
+    }),
+    readOpt
+  );
+  prefetcher.install({ eventSource: null, eventTypes: {} }, readCleanup, /** @type {any} */ (mockPrefetchDoc));
+
+  const makeCardTileTarget = (chid) => ({
+    closest(sel) {
+      if (sel === '.character_select[data-chid]') {
+        return {
+          getAttribute: (attr) => (attr === 'data-chid' ? String(chid) : null),
+          contains: () => false,
+        };
+      }
+      return null;
+    },
+  });
+
+  // `[P1-2]` Touch `pointerdown` (mobile scrolling) and right-click (`button: 2`) MUST trigger ZERO prefetches!
+  domHandlers.get('pointerdown')({ pointerType: 'touch', button: 0, target: makeCardTileTarget(0) });
+  domHandlers.get('pointerdown')({ pointerType: 'mouse', button: 2, target: makeCardTileTarget(0) });
+  assert.equal(readHitsOnServer.char, 0, 'Touch scroll & right-click must trigger 0 prefetches');
+
+  // Empty-chat card (`fresh.png`, `chat: ''`, deleted worldbook `已删世界书`) skips `/api/chats/get` AND deleted worldbook!
+  domHandlers.get('pointerdown')({ pointerType: 'mouse', button: 0, target: makeCardTileTarget(1) });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(readHitsOnServer.char, 1, 'Prefetched fresh.png character data');
+  assert.equal(readHitsOnServer.chat, 0, 'Empty ch.chat must NOT prefetch /api/chats/get');
+  assert.equal(readHitsOnServer.wi, 0, 'Deleted worldbook not in getWorldInfoNames() must be skipped');
+
+  // FormData POST to `/api/characters/edit` MUST invalidate cached `fresh.png` at top of `wrappedFetch`!
+  const fakeFormData = typeof FormData !== 'undefined' ? new FormData() : { nonStringFormData: true };
+  await prefetchMockHost.fetch('/api/characters/edit', { method: 'POST', body: /** @type {any} */ (fakeFormData) });
+  assert.equal(readHitsOnServer.editFormData, 1);
+  await prefetchMockHost.fetch('/api/characters/get', {
+    method: 'POST',
+    body: JSON.stringify({ avatar_url: 'fresh.png' }),
+  });
+  assert.equal(readHitsOnServer.char, 2, 'FormData /api/characters/edit invalidated stale character cache');
+
+  // Mobile tap / programmatic `selectCharacterById` waterfall collapse:
+  // Real `POST /api/characters/get` on `dp.png` automatically parallel-fires `chats/get` + `worldinfo/get`!
+  const charResPromise = prefetchMockHost.fetch('/api/characters/get', {
+    method: 'POST',
+    body: JSON.stringify({ avatar_url: 'dp.png' }),
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(readHitsOnServer.chat, 1, 'Stage 2 chats/get launched in parallel while Stage 1 characters/get ran');
+  assert.equal(readHitsOnServer.wi, 1, 'Stage 3 worldinfo/get launched in parallel while Stage 1 characters/get ran');
+
+  // Concurrent `loadWorldInfo('斗破苍穹')` before `wiGate` releases joins Single-Flight (`readHitsOnServer.wi` stays 1)!
+  const secondWiCaller = prefetchMockHost.fetch('/api/worldinfo/get', {
+    method: 'POST',
+    body: JSON.stringify({ name: '斗破苍穹' }),
+  });
+  releaseWiFlight();
+  const [charRes, wiRes2] = await Promise.all([charResPromise, secondWiCaller]);
+  assert.equal((await charRes.json()).avatar, 'dp.png');
+  assert.equal((await wiRes2.json()).entries['0'].content, 'ok');
+  assert.equal(readHitsOnServer.wi, 1, 'Concurrent worldinfo/get shared Single-Flight without duplicate 2MB download');
+
+  // Subsequent `getChat()` consumes prefetched `chats/get` once (even with sanitized `ch_name`), and binary `chats/save` invalidates any future cache
+  const chatHitRes = await prefetchMockHost.fetch('/api/chats/get', {
+    method: 'POST',
+    body: JSON.stringify({ ch_name: '斗破苍穹_sanitized', file_name: 'dp-chat-1', avatar_url: 'dp.png' }),
+  });
+  assert.equal((await chatHitRes.json())[1].mes, 'hello');
+  assert.equal(readHitsOnServer.chat, 1, 'Served from parallel prefetch cache (0 extra round-trip)');
+  assert.ok(readOpt.stats.prefetchHits >= 2);
+
+  // Consume-once proof: a second `/api/chats/get` hits server fresh
+  await prefetchMockHost.fetch('/api/chats/get', {
+    method: 'POST',
+    body: JSON.stringify({ ch_name: '斗破苍穹', file_name: 'dp-chat-1', avatar_url: 'dp.png' }),
+  });
+  assert.equal(readHitsOnServer.chat, 2, 'Consume-once read cache never serves stale chat on subsequent reads');
+
+  // Hot-floor image `decoding="async"` without `loading="lazy"` + lossless `restoreAllImages`
+  const hotFloorImg = makeFakeImg({}, true);
+  imgGov.optimizeHotFloorImages([/** @type {any} */ ({ querySelectorAll: () => [hotFloorImg] })]);
+  assert.equal(hotFloorImg.getAttribute('decoding'), 'async');
+  assert.equal(hotFloorImg.hasAttribute('loading'), false, 'Hot visible floor images must NOT set loading="lazy"');
+  imgGov.restoreAllImages();
+  assert.equal(hotFloorImg.hasAttribute('decoding'), false);
+
+  readCleanup.runAll();
+
+  console.log(`ALL_V1_3_TESTS_PASSED (12 suites | 5000 lorebook entries in ${elapsedMs.toFixed(2)}ms | gzip ${gz.rawBytes}B -> ${gz.gzipBytes}B)`);
 }
 
 runTests().catch((err) => {

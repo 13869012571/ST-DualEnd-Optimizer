@@ -13,11 +13,32 @@
       "fallback": null
     },
     {
+      "id": "characters-list",
+      "owner": "sillytavern",
+      "symbol": "SillyTavern.getContext.characters",
+      "required": false,
+      "fallback": "CardClickPrefetcher skips hover/idle character pre-warming while keeping all runtime & iframe optimizations active."
+    },
+    {
+      "id": "request-headers",
+      "owner": "sillytavern",
+      "symbol": "SillyTavern.getContext.getRequestHeaders",
+      "required": false,
+      "fallback": "Falls back to standard JSON Content-Type header or defers to SillyTavern's native fetch flow."
+    },
+    {
+      "id": "worldinfo-names",
+      "owner": "sillytavern",
+      "symbol": "SillyTavern.getContext.getWorldInfoNames",
+      "required": false,
+      "fallback": "Delegates worldbook existence validation directly to loadWorldInfo without pre-filtering."
+    },
+    {
       "id": "worldinfo-load",
       "owner": "sillytavern",
       "symbol": "SillyTavern.getContext.loadWorldInfo",
       "required": false,
-      "fallback": "Worldbook Fast Inspector shows a friendly unsupported notice if loadWorldInfo is absent."
+      "fallback": "Worldbook Fast Inspector shows a friendly unsupported notice and CardClickPrefetcher falls back to /api/worldinfo/get."
     },
     {
       "id": "worldinfo-save",
@@ -45,7 +66,7 @@
       "owner": "tavern-helper",
       "symbol": "window.TavernHelper",
       "required": false,
-      "fallback": "Skips TavernHelper render-depth telemetry and preset depth tuning when JS-Slash-Runner is not installed."
+      "fallback": "Skips TavernHelper render-depth telemetry, preset depth tuning, and message-iframe diet rewrites when JS-Slash-Runner is not installed."
     },
     {
       "id": "power-user-settings",

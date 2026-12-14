@@ -459,6 +459,26 @@ export class FastLoadGovernor {
   }
 
   /**
+   * Apply off-main-thread `decoding="async"` (without `loading="lazy"`) to visible hot-floor images
+   * (strictly skipping `.TH-render`) so slow external GIFs never block main-thread rasterization.
+   * @param {Element[]} hotFloors
+   */
+  optimizeHotFloorImages(hotFloors) {
+    const cfg = this._getSettings?.() || {};
+    if (!cfg.enabled || !cfg.enableAsyncImageDecode || !Array.isArray(hotFloors)) return;
+
+    for (const floor of hotFloors) {
+      if (!floor || typeof floor.querySelectorAll !== 'function') continue;
+      const imgs = floor.querySelectorAll('.mes_block img');
+      imgs.forEach((img) => {
+        if (!img.closest?.('.TH-render')) {
+          this._patchImageAttr(img, { decoding: 'async' });
+        }
+      });
+    }
+  }
+
+  /**
    * Restore original `decoding` and `loading` attributes on all tracked images and empty the tracking map.
    */
   restoreAllImages() {

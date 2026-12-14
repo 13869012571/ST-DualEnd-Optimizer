@@ -1,5 +1,5 @@
 /**
- * ST-DualEnd-Optimizer v1.2.0 (星枢 · 酒馆双端兼容与性能优化引擎)
+ * ST-DualEnd-Optimizer v1.3.0 (星枢 · 酒馆双端兼容与性能优化引擎)
  * Browser-side SillyTavern UI Extension for Local (Windows/macOS) & Cloud (Linux + BaiBaoKu) parity.
  *
  * Lifecycle Contract (`sillytavern-extension-dev`):
@@ -22,12 +22,16 @@ import {
   resolveEventTypes,
   restoreHostPresetValuesInMemory,
 } from './src/fast-load-governor.js';
+import { SmartIframeAccelerator } from './src/iframe-accelerator.js';
+import { CardClickPrefetcher } from './src/card-prefetcher.js';
 
 export const EXTENSION_NAMESPACE = 'st_dual_end_optimizer';
 const MAX_HOT_FLOORS = 20;
 
 export const DEFAULT_SETTINGS = Object.freeze({
   enabled: true,
+  enableIframeAccelerator: true,
+  enableCardPrefetch: true,
   enableNetworkGzip: true,
   enableSettingsDedupe: true,
   gzipMinKb: 128,
@@ -76,6 +80,10 @@ let pendingBootTimer = 0;
 let bridgeInstance = null;
 /** @type {NetworkSaveOptimizer | null} */
 let netOptInstance = null;
+/** @type {SmartIframeAccelerator | null} */
+let iframeAccelInstance = null;
+/** @type {CardClickPrefetcher | null} */
+let cardPrefetchInstance = null;
 /** @type {FastLoadGovernor | null} */
 let loadGovernorInstance = null;
 /** @type {ChatDomVirtualizer | null} */
@@ -253,8 +261,16 @@ function mountSettingsUi(cleanup) {
 
         <div class="st-deo-grid">
           <label class="st-deo-check">
+            <input type="checkbox" data-key="enableIframeAccelerator" ${cfg.enableIframeAccelerator ? 'checked' : ''} />
+            <span>正文状态栏/选项/折叠美化帧零外链瘦身加速（按需剥除 254KB Tailwind JIT 与跨境 CDN）</span>
+          </label>
+          <label class="st-deo-check">
+            <input type="checkbox" data-key="enableCardPrefetch" ${cfg.enableCardPrefetch ? 'checked' : ''} />
+            <span>点卡三路并行折瀑布与常用浅载卡静默预热（鼠标悬停预取 + 触屏零误触并流）</span>
+          </label>
+          <label class="st-deo-check">
             <input type="checkbox" data-key="enableAsyncImageDecode" ${cfg.enableAsyncImageDecode ? 'checked' : ''} />
-            <span>角色头像与冷楼层媒体异步解码 / 懒加载（减主线程阻塞）</span>
+            <span>全楼层图片异步解码与冷楼层懒加载（防慢外链动图卡主线程）</span>
           </label>
           <label class="st-deo-check">
             <input type="checkbox" data-key="enableSmoothScrollBack" ${cfg.enableSmoothScrollBack ? 'checked' : ''} />
@@ -331,6 +347,8 @@ function mountSettingsUi(cleanup) {
     if (!card) return;
     const diag = bridgeInstance.getDiagnostics();
     const net = netOptInstance?.stats;
+    const ifrStats = iframeAccelInstance?.stats;
+    const prefStats = cardPrefetchInstance?.stats;
     const coldCnt = virtualizerInstance?.coldFloorCount ?? 0;
     const liveIfr = virtualizerInstance?.liveIframeCount ?? 0;
     const wiPerPage = wbInspectorInstance?.getNativePerPage() ?? 0;
@@ -398,7 +416,8 @@ function mountSettingsUi(cleanup) {
       <div><b>首屏加载审计：</b>服务端角色列表 ${lazyBadge} · 首屏渲染楼层 <b>${escapeHtml(truncText)}</b>${budgetHint}</div>
       <div><b>设置体积审计：</b><code>oai_settings</code> ${escapeHtml(formatBytes(w.oaiBytes))} + <code>extension_settings</code> ${escapeHtml(formatBytes(w.extBytes))}${oaiWarn}</div>
       <div><b>协同扩展识别：</b>${peers}${thDepthNote}</div>
-      <div><b>本次会话减负：</b>Gzip 压缩 ${Number(net?.compressedCount) || 0} 次 · 合并/拦截冗余保存 ${(Number(net?.dedupedSettingsCount) || 0) + (Number(net?.coalescedSettingsCount) || 0)} 次 · 省流量 <b>${escapeHtml(formatBytes(net?.bytesSaved ?? 0))}</b> · 离屏隔离冷楼层 <b>${Number(coldCnt) || 0}</b> 层</div>
+      <div><b>点卡与美化帧加速：</b>瘦身美化帧 <b>${Number(ifrStats?.acceleratedFrames) || 0}</b> 帧（免除冗余 JIT <b>${Number(ifrStats?.strippedTailwindFrames) || 0}</b> 帧 · 清零跨境 CDN 请求 <b>${Number(ifrStats?.eliminatedCdnRequests) || 0}</b> 次） · 点卡并流/预热命中 <b>${Number(net?.prefetchHits) || 0}</b> 次（直供 <b>${escapeHtml(formatBytes(net?.prefetchBytesServed ?? 0))}</b> · 空闲预热 <b>${Number(prefStats?.idlePrewarmedCards) || 0}</b> 卡）</div>
+      <div><b>本次会话减负：</b>Gzip 压缩 ${Number(net?.compressedCount) || 0} 次 · 合并/拦截冗余保存 ${(Number(net?.dedupedSettingsCount) || 0) + (Number(net?.coalescedSettingsCount) || 0)} 次 · 省上传流量 <b>${escapeHtml(formatBytes(net?.bytesSaved ?? 0))}</b> · 离屏隔离冷楼层 <b>${Number(coldCnt) || 0}</b> 层</div>
       ${wipWarn}
     `;
   };
@@ -544,7 +563,7 @@ function mountSettingsUi(cleanup) {
   wrapper.querySelector('#st-deo-export-cfg')?.addEventListener('click', () => {
     const payload = {
       schema: EXTENSION_NAMESPACE,
-      version: '1.2.0',
+      version: '1.3.0',
       exportedAt: new Date().toISOString(),
       settings: pickExportableSettings(getSettings()),
     };
@@ -606,6 +625,8 @@ export async function bootRuntime() {
 
   const bridge = new DualEndCompatBridge(getHostContext);
   const netOpt = new NetworkSaveOptimizer(getSettings);
+  const iframeAccel = new SmartIframeAccelerator(getSettings);
+  const cardPrefetch = new CardClickPrefetcher(getSettings, getHostContext, netOpt);
   const loadGovernor = new FastLoadGovernor(getSettings, getHostContext);
   const virtualizer = new ChatDomVirtualizer(getSettings, bridge, loadGovernor);
   const streamGpu = new StreamAndGpuStabilizer(getSettings);
@@ -617,6 +638,8 @@ export async function bootRuntime() {
 
   bridgeInstance = bridge;
   netOptInstance = netOpt;
+  iframeAccelInstance = iframeAccel;
+  cardPrefetchInstance = cardPrefetch;
   loadGovernorInstance = loadGovernor;
   virtualizerInstance = virtualizer;
   streamGpuInstance = streamGpu;
@@ -624,6 +647,8 @@ export async function bootRuntime() {
   quickBarInstance = quickBar;
 
   netOpt.install(cleanup);
+  iframeAccel.install(cleanup);
+  cardPrefetch.install(ctx, cleanup);
   loadGovernor.install(ctx, cleanup);
   streamGpu.install(ctx, cleanup);
   virtualizer.install(ctx, cleanup);
@@ -726,6 +751,8 @@ export function disableExtension() {
   }
   bridgeInstance = null;
   netOptInstance = null;
+  iframeAccelInstance = null;
+  cardPrefetchInstance = null;
   loadGovernorInstance = null;
   virtualizerInstance = null;
   streamGpuInstance = null;
