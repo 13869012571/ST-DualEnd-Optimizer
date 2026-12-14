@@ -17,7 +17,7 @@
       "owner": "sillytavern",
       "symbol": "SillyTavern.getContext.characters",
       "required": false,
-      "fallback": "CardClickPrefetcher skips hover/idle character pre-warming while keeping all runtime & iframe optimizations active."
+      "fallback": "CardClickPrefetcher skips critical-path /api/chats/get parallelization while keeping all other host optimizations active."
     },
     {
       "id": "request-headers",
@@ -31,14 +31,14 @@
       "owner": "sillytavern",
       "symbol": "SillyTavern.getContext.getWorldInfoNames",
       "required": false,
-      "fallback": "Delegates worldbook existence validation directly to loadWorldInfo without pre-filtering."
+      "fallback": "Worldbook Fast Inspector falls back to reading #world_editor_select DOM options."
     },
     {
       "id": "worldinfo-load",
       "owner": "sillytavern",
       "symbol": "SillyTavern.getContext.loadWorldInfo",
       "required": false,
-      "fallback": "Worldbook Fast Inspector shows a friendly unsupported notice and CardClickPrefetcher falls back to /api/worldinfo/get."
+      "fallback": "Worldbook Fast Inspector shows a friendly unsupported notice when loadWorldInfo is unavailable."
     },
     {
       "id": "worldinfo-save",
@@ -66,14 +66,14 @@
       "owner": "tavern-helper",
       "symbol": "window.TavernHelper",
       "required": false,
-      "fallback": "Skips TavernHelper render-depth telemetry, preset depth tuning, and message-iframe diet rewrites when JS-Slash-Runner is not installed."
+      "fallback": "Skips TavernHelper render-depth telemetry and optional preset depth tuning when JS-Slash-Runner is not installed."
     },
     {
       "id": "power-user-settings",
       "owner": "sillytavern",
       "symbol": "SillyTavern.getContext.powerUserSettings",
       "required": false,
-      "fallback": "Skips one-click chat_truncation first-screen floor preset tuning if powerUserSettings is unavailable."
+      "fallback": "Skips one-click chat_truncation and streaming_fps preset tuning if powerUserSettings is unavailable."
     },
     {
       "id": "save-settings-debounced",

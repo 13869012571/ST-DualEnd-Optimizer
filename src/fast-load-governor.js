@@ -1,9 +1,12 @@
 /**
- * First-Screen Fast Load Governor, Async Image Decoder & Guarded Scroll-Back Paginator (v1.2.0)
- * - Zero silent boot-time hijacking of host sliders (`power_user.chat_truncation` or `tavern_helper.render.depth`).
- * - Explicit one-click Fast Load Budget preset (`20` initial floors + `4` live TavernHelper iframes) with single-capture
- *   `hostPresetBackup` snapshot, `SETTINGS_UPDATED` real-persistence handshake (`.on` + `removeListener`, never `.once`
- *   to avoid `lib/eventemitter.js:190` anonymous wrapper leak), and deterministic `cleanExtension()` rollback.
+ * First-Screen Fast Load Governor, Streaming FPS Budget, Async Image Decoder & Guarded Scroll-Back Paginator (v1.4.0)
+ * - Zero silent boot-time hijacking of host sliders (`power_user.chat_truncation`, `power_user.streaming_fps`, or optional `tavern_helper.render.depth`).
+ * - Explicit one-click Fast Load Budget preset (`20` initial floors + `15 FPS` step-5 streaming cadence + optional `4` live TavernHelper iframes)
+ *   with field-level incremental `hostPresetBackup` snapshot (100% backward-compatible with v1.2/v1.3 backups),
+ *   `SETTINGS_UPDATED` real-persistence handshake (`.on` + `removeListener`, never `.once` to avoid `lib/eventemitter.js:190` wrapper leak),
+ *   and deterministic `cleanExtension()` rollback.
+ * - Stateless `isHostGenerating(ctx, doc)` reads `ctx.streamingProcessor` and `document.body.dataset.generating === 'true'`
+ *   (`script.js:4430, 7079, 7088`), eliminating `GENERATION_STARTED` (`script.js:4299`) permanent deadlocks on slash-command / early-return branches.
  * - Off-main-thread `decoding="async"` & `loading="lazy"` on `#message_template` / `#inline_avatar_template` and cold
  *   historical floor images (excluding `.TH-render`), tracked in an in-memory `Map` with detached-node pruning and
  *   zero `data-*` attribute pollution inside `.mes_text`.
@@ -18,6 +21,33 @@
  */
 export function resolveEventTypes(ctx) {
   return ctx?.eventTypes || ctx?.event_types || {};
+}
+
+/**
+ * Stateless check for active SillyTavern generation (`script.js:4430, 5575, 7079, 7088`).
+ * Immune to the 5 early-return branches between `GENERATION_STARTED` (`script.js:4299`) and `deactivateSendButtons()`
+ * (`script.js:4430`) where slash commands (`/echo`, `/setvar`) exit without emitting `GENERATION_ENDED`.
+ * @param {any} ctx
+ * @param {Document | null | undefined} [doc]
+ * @returns {boolean}
+ */
+export function isHostGenerating(ctx, doc = globalThis.document) {
+  if (Boolean(ctx?.streamingProcessor)) return true;
+  if (doc?.body?.dataset?.generating === 'true') return true;
+  return false;
+}
+
+/**
+ * Snap and clamp `streaming_fps` to SillyTavern's native `#streaming_fps` slider contract (`index.html:5353`, `min=5 max=100 step=5`).
+ * @param {any} rawVal
+ * @param {number} [fallback=15]
+ * @returns {number}
+ */
+export function normalizeStreamingFpsStep5(rawVal, fallback = 15) {
+  const num = typeof rawVal === 'number' ? rawVal : (typeof rawVal === 'string' && rawVal.trim() !== '' ? Number(rawVal) : NaN);
+  if (!Number.isFinite(num)) return fallback;
+  const stepped = Math.round(num / 5) * 5;
+  return Math.max(5, Math.min(100, stepped));
 }
 
 /**
@@ -112,8 +142,23 @@ export function syncChatTruncationDom(val, doc = globalThis.document) {
 }
 
 /**
- * Restore snapshotted host `chat_truncation` and `tavern_helper.render.depth` in memory and clear `hostPresetBackup`.
- * Must be called BEFORE `delete ctx.extensionSettings[EXTENSION_NAMESPACE]` in `cleanExtension()`.
+ * Keep native `#streaming_fps` & `#streaming_fps_counter` UI controls (`index.html:5353-5354`) synced with `power_user.streaming_fps`.
+ * @param {number} val
+ * @param {Document | undefined} [doc]
+ */
+export function syncStreamingFpsDom(val, doc = globalThis.document) {
+  if (!doc || typeof doc.getElementById !== 'function') return;
+  for (const id of ['streaming_fps', 'streaming_fps_counter']) {
+    const input = doc.getElementById(id);
+    if (input && 'value' in input) {
+      input.value = String(val);
+    }
+  }
+}
+
+/**
+ * Restore snapshotted host `chat_truncation`, `streaming_fps`, and optional `tavern_helper.render.depth` in memory
+ * and clear `hostPresetBackup`. Must be called BEFORE `delete ctx.extensionSettings[EXTENSION_NAMESPACE]` in `cleanExtension()`.
  * @param {any} ctx
  * @param {Record<string, any> | null | undefined} settingsObj
  * @param {Document | undefined} [doc]
@@ -137,6 +182,19 @@ export function restoreHostPresetValuesInMemory(ctx, settingsObj, doc = globalTh
     const safeTrunc = Math.min(1000, Math.round(backup.chatTruncation));
     ctx.powerUserSettings.chat_truncation = safeTrunc;
     syncChatTruncationDom(safeTrunc, doc);
+    restoredAny = true;
+  }
+
+  if (
+    typeof backup.streamingFps === 'number' &&
+    Number.isFinite(backup.streamingFps) &&
+    backup.streamingFps >= 1 &&
+    ctx?.powerUserSettings &&
+    typeof ctx.powerUserSettings === 'object'
+  ) {
+    const safeFps = Math.min(100, Math.max(1, Math.round(backup.streamingFps)));
+    ctx.powerUserSettings.streaming_fps = safeFps;
+    syncStreamingFpsDom(safeFps, doc);
     restoredAny = true;
   }
 
@@ -169,8 +227,7 @@ export class FastLoadGovernor {
     this._trackedImages = new Map();
     this._presetBusy = false;
 
-    // Guarded upward-scroll pagination state
-    this._genActive = false;
+    // Guarded upward-scroll pagination state (stateless host generation detection via `isHostGenerating`)
     this._lastChatChangedAt = 0;
     this._gestureUntil = 0;
     this._touchStartY = null;
@@ -211,20 +268,13 @@ export class FastLoadGovernor {
           this._onMoreMessagesLoaded();
         });
       }
+      // Clear any active upward-wheel gesture window on generation attempt, NEVER latching a boolean `_genActive` (`[P1]`)
       if (ev.GENERATION_STARTED) {
         cleanup.listenEvent(es, ev.GENERATION_STARTED, (_type, _opts, dryRun) => {
           if (!dryRun) {
-            this._genActive = true;
             this._gestureUntil = 0;
           }
         });
-      }
-      for (const endEvt of ['GENERATION_ENDED', 'GENERATION_STOPPED']) {
-        if (ev[endEvt]) {
-          cleanup.listenEvent(es, ev[endEvt], () => {
-            this._genActive = false;
-          });
-        }
       }
     }
 
@@ -275,7 +325,6 @@ export class FastLoadGovernor {
     cleanup.add('teardown-fast-load-governor', () => {
       this._clearExpandTimer();
       this._expanding = false;
-      this._genActive = false;
       this._gestureUntil = 0;
       this._touchStartY = null;
       this._lastExpandedFirstMesId = null;
@@ -293,7 +342,6 @@ export class FastLoadGovernor {
   _onChatChanged() {
     this._clearExpandTimer();
     this._lastChatChangedAt = Date.now();
-    this._genActive = false;
     this._gestureUntil = 0;
     this._touchStartY = null;
     this._expanding = false;
@@ -335,9 +383,10 @@ export class FastLoadGovernor {
     if (now - this._lastChatChangedAt < 900) {
       return false;
     }
-    // Guard 3: block during both streaming and non-streaming generation
+    // Guard 3 (`[P1]`): stateless host generation check (immune to slash-command early-return deadlocks)
+    const doc = chatEl.ownerDocument || globalThis.document;
     const liveCtx = this._getContext?.();
-    if (this._genActive || Boolean(liveCtx?.streamingProcessor)) {
+    if (isHostGenerating(liveCtx, doc)) {
       return false;
     }
     // Guard 4: strict top scroll zone (`<= 20px`)
@@ -345,7 +394,6 @@ export class FastLoadGovernor {
       return false;
     }
     // Guard 5: `#show_more_messages` present inside `#chat` AND strictly inside browser viewport (`rect.top >= 0`)
-    const doc = chatEl.ownerDocument || globalThis.document;
     const win = doc?.defaultView || globalThis.window;
     const showMoreBtn = chatEl.querySelector('#show_more_messages');
     if (!(showMoreBtn instanceof HTMLElement) || !isShowMoreStrictlyInViewport(showMoreBtn, win)) {
@@ -502,8 +550,8 @@ export class FastLoadGovernor {
   }
 
   /**
-   * Explicit user action: snapshot host defaults (once), write fast first-screen floor & TavernHelper render depth,
-   * and await true `SETTINGS_UPDATED` disk persistence before permitting page reload.
+   * Explicit user action: incrementally snapshot untouched host defaults, apply fast first-screen floor,
+   * step-5 aligned `streaming_fps`, and optional TavernHelper render depth, then await `SETTINGS_UPDATED`.
    * @param {{ timeoutMs?: number, doc?: Document }} [options]
    */
   async applyFastLoadPreset({ timeoutMs = 4500, doc = globalThis.document } = {}) {
@@ -525,33 +573,47 @@ export class FastLoadGovernor {
         ? Math.round(settings.fastThRenderDepth)
         : 4;
       const targetTrunc = Math.max(5, Math.min(200, rawTrunc));
+      const targetFps = normalizeStreamingFpsStep5(settings.fastStreamingFps, 15);
       const targetDepth = Math.max(1, Math.min(30, rawDepth));
 
-      const hasExistingBackup =
-        settings.hostPresetBackup &&
-        typeof settings.hostPresetBackup === 'object' &&
-        !Array.isArray(settings.hostPresetBackup);
+      if (
+        !settings.hostPresetBackup ||
+        typeof settings.hostPresetBackup !== 'object' ||
+        Array.isArray(settings.hostPresetBackup)
+      ) {
+        settings.hostPresetBackup = {};
+      }
+      const backup = settings.hostPresetBackup;
 
-      if (!hasExistingBackup) {
-        const prevTrunc = typeof ctx.powerUserSettings?.chat_truncation === 'number'
+      // Field-level incremental capture: preserves original v1.2/v1.3 backups while backfilling newly added fields (`streamingFps`)
+      if (backup.chatTruncation === undefined) {
+        backup.chatTruncation = typeof ctx.powerUserSettings?.chat_truncation === 'number'
           ? ctx.powerUserSettings.chat_truncation
           : null;
-        const prevDepth = typeof ctx.extensionSettings?.tavern_helper?.render?.depth === 'number'
+      }
+      if (backup.streamingFps === undefined) {
+        backup.streamingFps = typeof ctx.powerUserSettings?.streaming_fps === 'number'
+          ? ctx.powerUserSettings.streaming_fps
+          : null;
+      }
+      if (backup.thRenderDepth === undefined) {
+        backup.thRenderDepth = typeof ctx.extensionSettings?.tavern_helper?.render?.depth === 'number'
           ? ctx.extensionSettings.tavern_helper.render.depth
           : null;
-        settings.hostPresetBackup = {
-          chatTruncation: prevTrunc,
-          thRenderDepth: prevDepth,
-        };
       }
 
       let changedTruncation = false;
+      let changedStreamingFps = false;
       let changedThDepth = false;
 
       if (ctx.powerUserSettings && typeof ctx.powerUserSettings === 'object') {
         ctx.powerUserSettings.chat_truncation = targetTrunc;
         syncChatTruncationDom(targetTrunc, doc);
         changedTruncation = true;
+
+        ctx.powerUserSettings.streaming_fps = targetFps;
+        syncStreamingFpsDom(targetFps, doc);
+        changedStreamingFps = true;
       }
 
       if (ctx.extensionSettings?.tavern_helper?.render && typeof ctx.extensionSettings.tavern_helper.render === 'object') {
@@ -570,8 +632,10 @@ export class FastLoadGovernor {
         persisted: persistRes.persisted,
         reason: persistRes.reason,
         changedTruncation,
+        changedStreamingFps,
         changedThDepth,
         appliedTruncation: targetTrunc,
+        appliedStreamingFps: targetFps,
         appliedThDepth: targetDepth,
         needsReloadForTavernHelper,
       };

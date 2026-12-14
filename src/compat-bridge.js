@@ -319,6 +319,10 @@ export class DualEndCompatBridge {
       typeof ctx.powerUserSettings?.chat_truncation === 'number'
         ? ctx.powerUserSettings.chat_truncation
         : null;
+    const streamingFps =
+      typeof ctx.powerUserSettings?.streaming_fps === 'number'
+        ? ctx.powerUserSettings.streaming_fps
+        : null;
     const chars = Array.isArray(ctx.characters) ? ctx.characters : [];
     const characterCount = chars.length;
     const shallowCharacterCount = chars.filter((c) => c?.shallow === true).length;
@@ -329,6 +333,7 @@ export class DualEndCompatBridge {
       thPresetBytes,
       thRenderDepth,
       chatTruncation,
+      streamingFps,
       characterCount,
       shallowCharacterCount,
       lazyLoadActive,

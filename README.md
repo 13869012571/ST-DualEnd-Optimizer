@@ -1,6 +1,6 @@
 # 星枢 · 酒馆双端兼容与性能优化引擎 (`ST-DualEnd-Optimizer`)
 
-面向 **SillyTavern `1.18.0 ~ 1.19.1+`** 的纯浏览器端原生外部扩展，同一套仓库直接通吃 **Windows/macOS 本地酒馆** 与 **Linux 云端酒馆（含柏宝箱 `sillytavern-baibaoku` 服务端环境）**，支持热停用（`disable`）与彻底清理卸载（`clean`）双级无损还原。
+面向 **SillyTavern `1.18.0 ~ 1.19.1+`** 的**纯酒馆宿主级**浏览器端外部扩展，严格遵守 **「100% 兼容酒馆原生与第三方生态优先，绝不硬编码篡改任何第三方插件或预设私有模板」** 的架构准则，同一套仓库通吃 **Windows/macOS 本地酒馆** 与 **Linux 云端酒馆（含柏宝箱 `sillytavern-baibaoku` 服务端环境）**，支持热停用（`disable`）与彻底清理卸载（`clean`）双级无损还原。
 
 ---
 
@@ -14,43 +14,38 @@
 https://github.com/13869012571/ST-DualEnd-Optimizer
 ```
 
-3. 刷新页面后，在扩展列表展开 **「星枢 · 酒馆双端优化引擎」** 即可查看双端环境诊断、首屏加载审计与实时省流/减负统计。
+3. 刷新页面后，在扩展列表展开 **「星枢 · 酒馆双端优化引擎」** 即可查看双端环境诊断、首屏/流式加载审计与实时省流/减负统计。
 
 > **服务端首屏秒开搭配建议**：当拥有多张内嵌数 MB 数据的角色卡时，建议同步在本地与云端 `config.yaml` 中开启 `performance.lazyLoadCharacters: true` 并调大 `performance.memoryCacheCapacity: 256mb`（保持 `requestCompression.enabled: false` 由本扩展接管 `saveSettings` 指纹去重与原生 Gzip 压缩），可将每次 F5 刷新的 `/api/characters/all` 净荷从数十 MB 降至十几 KB。
 
 ---
 
-## 针对酒馆源码实测痛点的九大核心引擎（v1.3.0 点卡折瀑布与美化帧零外链提速版）
+## 针对酒馆源码实测痛点的八大纯宿主核心引擎（v1.4.0 纯宿主零耦合防争抢版）
 
-1. **酒馆助手正文美化帧零外链瘦身加速引擎（`src/iframe-accelerator.js`）**
-   - **根因**：`JS-Slash-Runner` 在每个 `TH-message--*` `srcdoc` 消息美化帧（状态栏、思维链折叠、小总结、剧情选项按钮等，单层楼常多达 7~8 个独立 iframe）的 `<head>` 硬注入 `254 KB` `tailwindcss.min.js` Play CDN JIT 实时编译器及 8 条无版本锁定的 `testingcf.jsdelivr.net` 外链（`fontawesome`、`jquery`、`jquery-ui`、`vue`、`vue-router`、`log.js`），且 Chromium 对 `<iframe srcdoc>` 忽略 `loading="lazy"`，导致进卡瞬间主线程同步编译数百 MB 冗余脚本并阻塞等待跨境 CDN。
-   - **治理**：严格仅针对带 `JS-Slash-Runner` 消息帧双特征的 `srcdoc` 外层 `<head>` 做去 Base64 干扰的保守依赖裁剪（绝不触碰后台 `TH-script--*` 模块帧与用户 `<body>` 内容）：自动剥除未使用的 Tailwind JIT、Vue、VueRouter、jQuery-UI 与 FontAwesome（命中 `fa-regular`/`far` 等宿主未内置字重时自动回退原 CDN）；将父文档已加载同源完整 `jquery` 与 `log.js` 预热为单份内存 `blob:` URL（100% 保留 `$('html').css(...)` 等完整原生 jQuery API，跨境 CDN 请求清零）；`disableExtension()` 支持栈顶安全还原与 `5000ms` 宽限期释放。
+1. **点卡关键路径 `/api/chats/get` 零争抢并流引擎（`src/card-prefetcher.js` + `src/network-optimizer.js`）**
+   - **架构边界**：彻底移除后台开机空闲预热、鼠标划过悬停预取及跨阶段 `/api/worldinfo/get` 并发抢跑，杜绝在小带宽云端挤占 `/api/characters/get` 管道，且零 `HTMLIFrameElement.prototype` 劫持、零第三方插件模板耦合（酒馆助手、STPT、柏宝书或任意预设升级永不失效）。
+   - **治理**：严格仅在用户**真实点击角色卡**（桌面端鼠标左键 `pointerdown` 命中 `.character_select[data-chid]` 或移动端/脚本真正发起 `POST /api/characters/get`）瞬间，并行拉起轻量的酒馆核心 `POST /api/chats/get`（仅对非空 `ch.chat` 生效），消掉原生 `unshallowCharacter` → `chats/get` 的串行往返；底层读共享配备最外层全格式（`Request`/`FormData`/`Uint8Array`/JSON）写路由即时失效、`epoch` 代次锁、Single-Flight 并发合并与单次消费即焚，零陈旧脏读。
 
-2. **点卡三路串行折瀑布与常用浅载卡静默预热引擎（`src/card-prefetcher.js` + `src/network-optimizer.js`）**
-   - **根因**：开启 `lazyLoadCharacters: true` 后，点击巨型角色卡串行等待 `POST /api/characters/get`（数 MB Gzip）→ `POST /api/chats/get` → `POST /api/worldinfo/get`（数 MB Gzip）三轮瀑布往返。
-   - **治理**：桌面端鼠标悬停 `120ms` / 左键按下（严格排除右键与移动端触屏滑动误触）并行预取三路数据；移动端轻点进卡在 `/api/characters/get` 起步瞬间自动并发拉起 `chats/get`（仅已有聊天卡）与 `loadWorldInfo`；`APP_READY` `2.5s` 空闲期静默串行预热最近游玩的 Top-2 浅载卡。底层读共享采用有界单次消费（consume-once）+ `/api/worldinfo/get` Single-Flight + 最外层全格式（`Request`/`FormData`/`Uint8Array`/JSON）写路由即时失效与 `epoch` 代次锁，零陈旧脏读。
+2. **首屏与流式轻载预算、全楼层异步图像解码与防刷爆顺滑续载引擎（`src/fast-load-governor.js`）**
+   - **一键首屏与流式轻载预算 + 增量备份兼容 + 无损回滚**：实时审计服务端 `lazyLoadCharacters`、首屏楼层 `chat_truncation`、流式刷新率 `streaming_fps`（原生默认 `30 FPS` 长回复每秒 30 次全量重跑正则/Markdown/DOM 重建）与可选助手深度；提供显式「🚀 一键套用首屏轻载预算（默认 `20` 楼 + `15 FPS` 步进 5 对齐 + 可选助手深度 `4` 楼）」与「↩ 还原套用前宿主原值」，字段级增量快照完美兼容旧版备份并在 `cleanExtension()` 卸载时自动优先还原。
+   - **无状态真实生成态识别**：统一直读宿主 `ctx.streamingProcessor` 与 `document.body.dataset.generating === 'true'`（免疫 `/echo`、`/setvar` 等斜杠命令早退不发 `GENERATION_ENDED` 导致的布尔锁死）。
+   - **模板与全楼层异步图像解码 + 视口严锚上滑自动续载**：`#message_template`、`#inline_avatar_template` 与冷热楼层图片（排除 `.TH-render`）内存 `Map` 快照异步解码；主动上滑到顶严格校验 `rect.top >= 0` + `scrollTop <= 20` + 单次手势即焚 + `750ms` 冷却锁顺滑续载。
 
-3. **首屏极速轻载预算、全楼层异步图像解码与防刷爆顺滑续载引擎（`src/fast-load-governor.js`）**
-   - **根因**：`chat_truncation: 100` 叠加数十条预设正则与酒馆助手 `render.depth: 0`（无限楼层注入 Play CDN Tailwind JIT iframe）会导致切卡与进档时主线程一次性同步构建上百层 DOM 假死；原生消息与角色列表头像模板未设 `decoding="async"`。
-   - **治理**：
-     - **一键首屏轻载预算 + 真实落盘握手 + 无损回滚**：实时审计服务端 `lazyLoadCharacters` 状态、首屏渲染楼层与酒馆助手活帧深度；提供显式「🚀 一键套用首屏轻载预算（默认 `20` 楼 + 助手活帧 `4` 楼）」与「↩ 还原套用前宿主原值」，首次套用自动备份宿主原值，严格监听 `SETTINGS_UPDATED` 真落盘事件（显式 `.on` + `removeListener` 杜绝自研 `EventEmitter.once` 泄漏）后再引导刷新，并在 `cleanExtension()` 卸载时自动优先还原宿主原值。
-     - **模板与全楼层异步图像解码**：对 `#message_template`、`#inline_avatar_template`、活跃热楼层（仅 `decoding="async"`）及历史冷楼层图片（`decoding="async"` + `loading="lazy"`，均排除 `.TH-render`）采用内存 `Map` 快照原始属性并自动清理脱树节点（`.mes_text` 零 `data-*` 属性污染）。
-     - **视口严锚上滑自动续载**：开启首屏截断后，用户主动上滑到顶时严格对齐 `utils.js` `isElementInViewport`（`rect.top >= 0`）+ `scrollTop <= 20` + 单次手势即焚 + `750ms` 冷却锁，自动无感续载上一批历史楼层，绝不丢失阅读滚动锚点，绝不惯性连环刷爆。
+3. **两阶段读写分离（FastDOM）历史楼层离屏渲染隔离（`src/dom-virtualizer.js`）**
+   - **零影响记忆插件**：所有酒馆记忆插件（柏宝书 `ST-BaiBai-Book`、原生 `Memory/Summarize`、`隐藏助手`）均直接读取 JS 内存数组 `ctx.chat`，绝不依赖屏幕外 CSS 像素绘制；`content-visibility: auto` 仅跳过屏幕外纯文本历史楼层的浏览器光栅化排版，不删改任何 DOM 节点或 Shadow DOM 摘要抽屉。
+   - **消除强制同步重排抖动（Zero Layout Thrashing）**：严格拆分为 Phase 1（纯读阶段：一次性采集全部楼层状态与新增冷层 `offsetHeight`）与 Phase 2（纯写阶段：集中写入 `--st-deo-floor-h` 与 `st-deo-cold-floor`），将百楼切卡时的 96 次连续强制同步重排压降至 1 次，并在流式生成期间自动静默暂停、生成结束后异步补跑。
 
 4. **巨型设置与存档透明 Gzip 压缩 + 真实落盘批次共享引擎（`src/network-optimizer.js`）**
    - 基于浏览器原生 C++ `CompressionStream('gzip')`（带 `2500ms` 超时熔断、反胀校验及 `400/415` 自动回退）对 `>= 128 KB` 的 `/api/settings/save`、`/api/chats/save`、`/api/worldinfo/edit` 请求启用透明 Gzip 压缩（实测缩减约 `85%`）；对 `/api/settings/save` 采用 **Single-Flight + Shared Pending-Latest 真实落盘批次共享**（零虚假提前 `200 OK`），`fetch` 包装支持栈安全旁路卸载。
 
-5. **零拆帧长楼层离屏渲染隔离与酒馆助手原生深度协同（`src/dom-virtualizer.js`）**
-   - 零拆装保护 `JS-Slash-Runner` 托管帧；对非活跃、非编辑态且不含活 `<iframe>` 的历史纯文本楼层实测高度写入 `--st-deo-floor-h` 并施加 `content-visibility: auto`；未装 `hide` 扩展时可选启用外部兄弟槽位旧楼层折叠（零污染聊天原文）。
+5. **流式输出竞态锁高与 26 层毛玻璃 GPU 卸载（`src/stream-gpu-stabilizer.js`）**
+   - 流式期间用 `requestAnimationFrame` 单调锁高（自动识别并跳过 `impersonate` 与后台静默总结 `quiet` 生成）并在结束/中止/切聊时同步释放；一键卸载酒馆 `style.css` 全部 26 处 `backdrop-filter: blur()`；通过全局 `Symbol.for` 单例调度壳接入 `1.19.0+` `messageFormatter`，反复启停零钩子泄漏。
 
-6. **流式输出竞态锁高与 26 层毛玻璃 GPU 卸载（`src/stream-gpu-stabilizer.js`）**
-   - 流式期间用 `requestAnimationFrame` 单调锁高并在结束/中止/切聊时同步释放；一键卸载酒馆 `style.css` 全部 26 处 `backdrop-filter: blur()`；通过全局 `Symbol.for` 单例调度壳接入 `1.19.0+` `messageFormatter`，反复启停零钩子泄漏。
-
-7. **`O(N)` 巨型多世界书免卡死虚拟速查台 + 原生编辑器防回滚同步（`src/worldbook-inspector.js`）**
+6. **`O(N)` 巨型多世界书免卡死虚拟速查台 + 原生编辑器防回滚同步（`src/worldbook-inspector.js`）**
    - 绕过原生 `world-info.js` $O(K^2)$ 关键词扫描与海量 Select2 节点构建，数千条世界书毫秒级按 `[系统]` / `W01` 等前缀分组、全文秒搜并安全切换单条开关（自动调用 `reloadWorldInfoEditor` 防原生闭包静默回滚）。
 
-8. **零 404 静默本地 ↔ 云端兼容桥（`src/compat-bridge.js`）**
-   - 启动期零盲目 HTTP 探测（本地零 404 报错）；手动探测严格校验 HTTP `200` + `application/json`；提供独立 `IndexedDB` 存储桥 `window.STDualEndBridge` 与便携双端配置导入/导出（自动剔除本机备份快照防跨机污染）。
+7. **零 404 静默本地 ↔ 云端兼容桥（`src/compat-bridge.js`）**
+   - 启动期零盲目 HTTP 探测（本地零 404 报错）；手动探测严格校验 HTTP `200` + `application/json`；提供独立 `IndexedDB` 存储桥 `window.STDualEndBridge` 与便携双端配置导入/导出（自动剔除本机备份快照与退役键）。
 
-9. **按需可选移动端左下悬浮快捷舱（`src/mobile-quickbar.js`）**
+8. **按需可选移动端左下悬浮快捷舱（`src/mobile-quickbar.js`）**
    - **桌面端默认关闭零打扰**，手机端可在设置面板一键勾选启用；自动适配 `env(safe-area-inset-bottom)` 与发送栏高度，折叠动作严格限定为近楼 `.mes_reasoning_details` 与顶层预设 `<details>`。

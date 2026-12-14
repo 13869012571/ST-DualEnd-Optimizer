@@ -123,7 +123,7 @@ export class StreamAndGpuStabilizer {
   _onStreamStart(type, dryRun) {
     this._onStreamEnd();
     const cfg = this._getSettings?.() || {};
-    if (!cfg.enabled || !cfg.enableStreamStabilizer || dryRun || type === 'impersonate') {
+    if (!cfg.enabled || !cfg.enableStreamStabilizer || dryRun || type === 'impersonate' || type === 'quiet') {
       this._skipCurrentGen = true;
       return;
     }

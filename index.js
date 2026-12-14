@@ -1,6 +1,6 @@
 /**
- * ST-DualEnd-Optimizer v1.3.0 (星枢 · 酒馆双端兼容与性能优化引擎)
- * Browser-side SillyTavern UI Extension for Local (Windows/macOS) & Cloud (Linux + BaiBaoKu) parity.
+ * ST-DualEnd-Optimizer v1.4.0 (星枢 · 酒馆双端兼容与性能优化引擎)
+ * Pure Host-Compatible Browser-side SillyTavern UI Extension for Local (Windows/macOS) & Cloud (Linux + BaiBaoKu) parity.
  *
  * Lifecycle Contract (`sillytavern-extension-dev`):
  * - `activateExtension()`: strictly synchronous; attaches cancellable one-shot `APP_READY` bootstrap without blocking ST loader.
@@ -8,6 +8,7 @@
  *   image attribute snapshots, observers, listeners, body classes, and bypasses fetch/formatter while preserving user settings.
  * - `cleanExtension()`: restores snapshotted `hostPresetBackup` values first, calls `disableExtension()`, deletes
  *   `extensionSettings[EXTENSION_NAMESPACE]`, triggers `saveSettingsDebounced()`, and deletes the IndexedDB database.
+ * - Zero third-party plugin/preset private template monkey-patching (`HTMLIFrameElement.prototype` 100% untouched).
  */
 
 import { CleanupRegistry } from './src/cleanup.js';
@@ -22,7 +23,6 @@ import {
   resolveEventTypes,
   restoreHostPresetValuesInMemory,
 } from './src/fast-load-governor.js';
-import { SmartIframeAccelerator } from './src/iframe-accelerator.js';
 import { CardClickPrefetcher } from './src/card-prefetcher.js';
 
 export const EXTENSION_NAMESPACE = 'st_dual_end_optimizer';
@@ -30,7 +30,6 @@ const MAX_HOT_FLOORS = 20;
 
 export const DEFAULT_SETTINGS = Object.freeze({
   enabled: true,
-  enableIframeAccelerator: true,
   enableCardPrefetch: true,
   enableNetworkGzip: true,
   enableSettingsDedupe: true,
@@ -41,6 +40,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   enableAsyncImageDecode: true,
   enableSmoothScrollBack: true,
   fastChatTruncation: 20,
+  fastStreamingFps: 15,
   fastThRenderDepth: 4,
   enableOldFloorFold: false,
   autoFoldOlderThan: 18,
@@ -80,8 +80,6 @@ let pendingBootTimer = 0;
 let bridgeInstance = null;
 /** @type {NetworkSaveOptimizer | null} */
 let netOptInstance = null;
-/** @type {SmartIframeAccelerator | null} */
-let iframeAccelInstance = null;
 /** @type {CardClickPrefetcher | null} */
 let cardPrefetchInstance = null;
 /** @type {FastLoadGovernor | null} */
@@ -107,13 +105,15 @@ export const NUMERIC_BOUNDS = Object.freeze({
   keepHotFloors: { min: 2, max: MAX_HOT_FLOORS, fallback: 4 },
   autoFoldOlderThan: { min: 4, max: 500, fallback: 18 },
   fastChatTruncation: { min: 5, max: 200, fallback: 20 },
+  fastStreamingFps: { min: 5, max: 100, step: 5, fallback: 15 },
   fastThRenderDepth: { min: 1, max: 30, fallback: 4 },
 });
 
 /**
- * Parse and clamp a numeric setting; rejects null/boolean/empty-string/array/NaN back to `bounds.fallback`.
+ * Parse, step-snap (when `bounds.step` is defined), and clamp a numeric setting;
+ * rejects null/boolean/empty-string/array/NaN back to `bounds.fallback`.
  * @param {any} val
- * @param {{ min: number, max: number, fallback: number }} bounds
+ * @param {{ min: number, max: number, step?: number, fallback: number }} bounds
  * @returns {number}
  */
 export function normalizeNumericSetting(val, bounds) {
@@ -126,7 +126,8 @@ export function normalizeNumericSetting(val, bounds) {
   if (!Number.isFinite(num)) {
     return bounds.fallback;
   }
-  return Math.max(bounds.min, Math.min(bounds.max, Math.round(num)));
+  const stepped = bounds.step ? Math.round(num / bounds.step) * bounds.step : Math.round(num);
+  return Math.max(bounds.min, Math.min(bounds.max, stepped));
 }
 
 /**
@@ -155,7 +156,7 @@ export function applyValidatedSettings(incoming, target) {
 }
 
 /**
- * Pick strictly portable `DEFAULT_SETTINGS` keys for JSON profile export (never leaks local `hostPresetBackup`).
+ * Pick strictly portable `DEFAULT_SETTINGS` keys for JSON profile export (never leaks local `hostPresetBackup` or retired keys).
  * @param {Record<string, any>} settingsObj
  * @returns {Record<string, any>}
  */
@@ -240,6 +241,7 @@ function mountSettingsUi(cleanup) {
   const cfg = getSettings();
   const safeHotFloors = normalizeNumericSetting(cfg.keepHotFloors, NUMERIC_BOUNDS.keepHotFloors);
   const safeFastTrunc = normalizeNumericSetting(cfg.fastChatTruncation, NUMERIC_BOUNDS.fastChatTruncation);
+  const safeFastFps = normalizeNumericSetting(cfg.fastStreamingFps, NUMERIC_BOUNDS.fastStreamingFps);
   const safeFastDepth = normalizeNumericSetting(cfg.fastThRenderDepth, NUMERIC_BOUNDS.fastThRenderDepth);
   const wrapper = document.createElement('div');
   wrapper.id = 'st-deo-settings-root';
@@ -256,17 +258,13 @@ function mountSettingsUi(cleanup) {
 
         <label class="st-deo-check">
           <input type="checkbox" data-key="enabled" ${cfg.enabled ? 'checked' : ''} />
-          <span><b>启用星枢双端兼容与性能总开关</b>（关闭即无损还原原生行为）</span>
+          <span><b>启用星枢双端兼容与性能总开关</b>（纯酒馆宿主级优化，关闭即无损还原）</span>
         </label>
 
         <div class="st-deo-grid">
           <label class="st-deo-check">
-            <input type="checkbox" data-key="enableIframeAccelerator" ${cfg.enableIframeAccelerator ? 'checked' : ''} />
-            <span>正文状态栏/选项/折叠美化帧零外链瘦身加速（按需剥除 254KB Tailwind JIT 与跨境 CDN）</span>
-          </label>
-          <label class="st-deo-check">
             <input type="checkbox" data-key="enableCardPrefetch" ${cfg.enableCardPrefetch ? 'checked' : ''} />
-            <span>点卡三路并行折瀑布与常用浅载卡静默预热（鼠标悬停预取 + 触屏零误触并流）</span>
+            <span>点卡关键路径 <code>/api/chats/get</code> 并流（零后台偷跑抢带宽 · 仅在真点击时消掉串行等待）</span>
           </label>
           <label class="st-deo-check">
             <input type="checkbox" data-key="enableAsyncImageDecode" ${cfg.enableAsyncImageDecode ? 'checked' : ''} />
@@ -286,7 +284,7 @@ function mountSettingsUi(cleanup) {
           </label>
           <label class="st-deo-check">
             <input type="checkbox" data-key="enableCssContainment" ${cfg.enableCssContainment ? 'checked' : ''} />
-            <span>历史纯文本楼层离屏渲染隔离（<code>content-visibility</code>）</span>
+            <span>历史纯文本楼层离屏渲染隔离（<code>content-visibility</code>，两阶段读写零抖动，不影响任何记忆插件读取 <code>ctx.chat</code>）</span>
           </label>
           <label class="st-deo-check">
             <input type="checkbox" data-key="enableStandaloneIframeLazy" ${cfg.enableStandaloneIframeLazy ? 'checked' : ''} />
@@ -294,7 +292,7 @@ function mountSettingsUi(cleanup) {
           </label>
           <label class="st-deo-check">
             <input type="checkbox" data-key="enableStreamStabilizer" ${cfg.enableStreamStabilizer ? 'checked' : ''} />
-            <span>流式输出高度单调锁（防折叠块顶跳抖屏）</span>
+            <span>流式输出高度单调锁（防折叠块顶跳抖屏，自动跳过后台静默总结）</span>
           </label>
           <label class="st-deo-check">
             <input type="checkbox" data-key="enableGpuBlurOffload" ${cfg.enableGpuBlurOffload ? 'checked' : ''} />
@@ -315,7 +313,11 @@ function mountSettingsUi(cleanup) {
           <input type="number" class="text_pole" min="5" max="200" data-num-key="fastChatTruncation" value="${safeFastTrunc}" />
         </div>
         <div class="st-deo-num-row">
-          <span>一键轻载档酒馆助手活帧渲染深度（<code>render.depth</code>）：</span>
+          <span>一键轻载档流式排版刷新率（<code>streaming_fps</code>，步进 5）：</span>
+          <input type="number" class="text_pole" min="5" max="100" step="5" data-num-key="fastStreamingFps" value="${safeFastFps}" />
+        </div>
+        <div class="st-deo-num-row">
+          <span>一键轻载档可选助手渲染深度（<code>render.depth</code>）：</span>
           <input type="number" class="text_pole" min="1" max="30" data-num-key="fastThRenderDepth" value="${safeFastDepth}" />
         </div>
         <div class="st-deo-num-row">
@@ -347,7 +349,6 @@ function mountSettingsUi(cleanup) {
     if (!card) return;
     const diag = bridgeInstance.getDiagnostics();
     const net = netOptInstance?.stats;
-    const ifrStats = iframeAccelInstance?.stats;
     const prefStats = cardPrefetchInstance?.stats;
     const coldCnt = virtualizerInstance?.coldFloorCount ?? 0;
     const liveIfr = virtualizerInstance?.liveIframeCount ?? 0;
@@ -388,7 +389,7 @@ function mountSettingsUi(cleanup) {
 
     const thDepthText = w.thRenderDepth === 0 ? '0（全量不限）' : String(w.thRenderDepth ?? '-');
     const thDepthNote = diag.peerExtensions.tavernHelper
-      ? ` · 酒馆助手活帧 <b>${Number(liveIfr) || 0}</b> 个（原生渲染深度=<b>${escapeHtml(thDepthText)}</b>）`
+      ? ` · 页面活帧 <b>${Number(liveIfr) || 0}</b> 个（助手渲染深度=<b>${escapeHtml(thDepthText)}</b>）`
       : '';
 
     let lazyBadge = '<span style="color:#94a3b8;">单卡/待判定</span>';
@@ -400,6 +401,8 @@ function mountSettingsUi(cleanup) {
 
     const truncVal = w.chatTruncation;
     const truncText = truncVal === 0 ? '0（全量不截断）' : (truncVal !== null ? `${Number(truncVal)} 楼` : '未知');
+    const fpsVal = w.streamingFps;
+    const fpsText = fpsVal !== null ? `${Number(fpsVal)} FPS` : '默认';
     const heavyFloorBudget =
       (truncVal !== null && (truncVal === 0 || truncVal > 30)) ||
       (diag.peerExtensions.tavernHelper && (w.thRenderDepth === 0 || (typeof w.thRenderDepth === 'number' && w.thRenderDepth > 8)));
@@ -413,10 +416,10 @@ function mountSettingsUi(cleanup) {
 
     card.innerHTML = `
       <div><b>当前运行端：</b>${endLabel}</div>
-      <div><b>首屏加载审计：</b>服务端角色列表 ${lazyBadge} · 首屏渲染楼层 <b>${escapeHtml(truncText)}</b>${budgetHint}</div>
+      <div><b>首屏与流式审计：</b>服务端角色列表 ${lazyBadge} · 当前首屏楼层 <b>${escapeHtml(truncText)}</b> · 流式刷新率 <b>${escapeHtml(fpsText)}</b>${budgetHint}</div>
       <div><b>设置体积审计：</b><code>oai_settings</code> ${escapeHtml(formatBytes(w.oaiBytes))} + <code>extension_settings</code> ${escapeHtml(formatBytes(w.extBytes))}${oaiWarn}</div>
       <div><b>协同扩展识别：</b>${peers}${thDepthNote}</div>
-      <div><b>点卡与美化帧加速：</b>瘦身美化帧 <b>${Number(ifrStats?.acceleratedFrames) || 0}</b> 帧（免除冗余 JIT <b>${Number(ifrStats?.strippedTailwindFrames) || 0}</b> 帧 · 清零跨境 CDN 请求 <b>${Number(ifrStats?.eliminatedCdnRequests) || 0}</b> 次） · 点卡并流/预热命中 <b>${Number(net?.prefetchHits) || 0}</b> 次（直供 <b>${escapeHtml(formatBytes(net?.prefetchBytesServed ?? 0))}</b> · 空闲预热 <b>${Number(prefStats?.idlePrewarmedCards) || 0}</b> 卡）</div>
+      <div><b>点卡关键路径并流：</b>真点击并流触发 <b>${(Number(prefStats?.clickPrefetchTriggers) || 0) + (Number(prefStats?.waterfallCollapseTriggers) || 0)}</b> 次 · 单飞/直供命中 <b>${Number(net?.prefetchHits) || 0}</b> 次（直供 <b>${escapeHtml(formatBytes(net?.prefetchBytesServed ?? 0))}</b> · 零后台抢带宽预热）</div>
       <div><b>本次会话减负：</b>Gzip 压缩 ${Number(net?.compressedCount) || 0} 次 · 合并/拦截冗余保存 ${(Number(net?.dedupedSettingsCount) || 0) + (Number(net?.coalescedSettingsCount) || 0)} 次 · 省上传流量 <b>${escapeHtml(formatBytes(net?.bytesSaved ?? 0))}</b> · 离屏隔离冷楼层 <b>${Number(coldCnt) || 0}</b> 层</div>
       ${wipWarn}
     `;
@@ -464,7 +467,7 @@ function mountSettingsUi(cleanup) {
 
   wrapper.querySelector('#st-deo-apply-fast')?.addEventListener('click', async () => {
     if (!loadGovernorInstance || loadGovernorInstance.isPresetBusy) return;
-    setPresetButtonsLocked(true, '⏳ 正在等待首屏轻载配置落盘（期间请勿切换修改酒馆助手设置面板）…');
+    setPresetButtonsLocked(true, '⏳ 正在等待首屏与流式轻载配置落盘…');
     try {
       const res = await loadGovernorInstance.applyFastLoadPreset({ timeoutMs: 4500 });
       if (!wrapper.isConnected || activeCleanup !== cleanup) return;
@@ -481,15 +484,15 @@ function mountSettingsUi(cleanup) {
       refreshDiagnosticsCard();
       if (res.needsReloadForTavernHelper) {
         const ok = await askUserConfirm(
-          '首屏轻载预算已落盘',
-          `已将首屏楼层设为 ${res.appliedTruncation} 楼、酒馆助手活帧渲染深度设为 ${res.appliedThDepth} 楼并写入磁盘。\n\n需立即刷新页面让酒馆助手 Pinia 内存同步新深度（避免被旧内存覆盖），是否立即刷新？`
+          '首屏与流式轻载预算已落盘',
+          `已将首屏楼层设为 ${res.appliedTruncation} 楼、流式刷新率设为 ${res.appliedStreamingFps} FPS、助手渲染深度设为 ${res.appliedThDepth} 楼并写入磁盘。\n\n是否立即刷新页面让可选的助手深度同步生效？`
         );
         if (ok && typeof location !== 'undefined') {
           location.reload();
         }
       } else {
         globalThis.toastr?.success?.(
-          `已将首屏渲染楼层设为 ${res.appliedTruncation} 楼并完成落盘`,
+          `已将首屏楼层设为 ${res.appliedTruncation} 楼、流式刷新率设为 ${res.appliedStreamingFps} FPS 并完成落盘`,
           '星枢首屏轻载'
         );
       }
@@ -501,7 +504,7 @@ function mountSettingsUi(cleanup) {
 
   wrapper.querySelector('#st-deo-restore-fast')?.addEventListener('click', async () => {
     if (!loadGovernorInstance || loadGovernorInstance.isPresetBusy) return;
-    setPresetButtonsLocked(true, '⏳ 正在将还原后的宿主原值写入磁盘（期间请勿操作酒馆助手设置面板）…');
+    setPresetButtonsLocked(true, '⏳ 正在将还原后的宿主原值写入磁盘…');
     try {
       const res = await loadGovernorInstance.restoreFastLoadPreset({ timeoutMs: 4500 });
       if (!wrapper.isConnected || activeCleanup !== cleanup) return;
@@ -518,13 +521,13 @@ function mountSettingsUi(cleanup) {
       if (res.needsReloadForTavernHelper) {
         const ok = await askUserConfirm(
           '宿主原值已还原落盘',
-          '已恢复套用前的首屏楼层与酒馆助手渲染深度并写入磁盘。是否立即刷新页面让酒馆助手生效？'
+          '已恢复套用前的首屏楼层、流式刷新率与渲染深度并写入磁盘。是否立即刷新页面？'
         );
         if (ok && typeof location !== 'undefined') {
           location.reload();
         }
       } else {
-        globalThis.toastr?.success?.('已还原套用前的宿主首屏加载原值', '星枢首屏轻载');
+        globalThis.toastr?.success?.('已还原套用前的宿主首屏与流式加载原值', '星枢首屏轻载');
       }
     } catch (err) {
       console.error('[ST-DualEnd-Optimizer] Failed to restore fast load preset:', err);
@@ -563,7 +566,7 @@ function mountSettingsUi(cleanup) {
   wrapper.querySelector('#st-deo-export-cfg')?.addEventListener('click', () => {
     const payload = {
       schema: EXTENSION_NAMESPACE,
-      version: '1.3.0',
+      version: '1.4.0',
       exportedAt: new Date().toISOString(),
       settings: pickExportableSettings(getSettings()),
     };
@@ -625,10 +628,9 @@ export async function bootRuntime() {
 
   const bridge = new DualEndCompatBridge(getHostContext);
   const netOpt = new NetworkSaveOptimizer(getSettings);
-  const iframeAccel = new SmartIframeAccelerator(getSettings);
   const cardPrefetch = new CardClickPrefetcher(getSettings, getHostContext, netOpt);
   const loadGovernor = new FastLoadGovernor(getSettings, getHostContext);
-  const virtualizer = new ChatDomVirtualizer(getSettings, bridge, loadGovernor);
+  const virtualizer = new ChatDomVirtualizer(getSettings, bridge, loadGovernor, getHostContext);
   const streamGpu = new StreamAndGpuStabilizer(getSettings);
   const wbInspector = new FastWorldbookInspector(getHostContext);
   const quickBar = new MobileQuickBar(getSettings, {
@@ -638,7 +640,6 @@ export async function bootRuntime() {
 
   bridgeInstance = bridge;
   netOptInstance = netOpt;
-  iframeAccelInstance = iframeAccel;
   cardPrefetchInstance = cardPrefetch;
   loadGovernorInstance = loadGovernor;
   virtualizerInstance = virtualizer;
@@ -647,7 +648,6 @@ export async function bootRuntime() {
   quickBarInstance = quickBar;
 
   netOpt.install(cleanup);
-  iframeAccel.install(cleanup);
   cardPrefetch.install(ctx, cleanup);
   loadGovernor.install(ctx, cleanup);
   streamGpu.install(ctx, cleanup);
@@ -697,10 +697,6 @@ export function activateExtension() {
       if (explicitlyDisabled || booted) return;
       bootRuntime();
     };
-    // Assign detachAppReadyFn BEFORE `es.on(...)` because SillyTavern's `APP_READY` uses `autoFireAfterEmit`
-    // (`events.js:113`), which invokes `onReady` synchronously if `APP_READY` has already fired; and use
-    // `.on()` rather than `.once()` because `lib/eventemitter.js:190` wraps `.once()` in an anonymous function
-    // that `.removeListener(event, onReady)` cannot match!
     detachAppReadyFn = () => {
       detachAppReadyFn = null;
       try {
@@ -751,7 +747,6 @@ export function disableExtension() {
   }
   bridgeInstance = null;
   netOptInstance = null;
-  iframeAccelInstance = null;
   cardPrefetchInstance = null;
   loadGovernorInstance = null;
   virtualizerInstance = null;
@@ -762,7 +757,7 @@ export function disableExtension() {
 }
 
 /**
- * Manifest `clean` hook: restores `hostPresetBackup` BEFORE removing the extension namespace (`[P2-1]`),
+ * Manifest `clean` hook: restores `hostPresetBackup` BEFORE removing the extension namespace,
  * unwinds active runtime hooks, triggers settings persistence, and deletes IndexedDB database.
  */
 export async function cleanExtension() {
