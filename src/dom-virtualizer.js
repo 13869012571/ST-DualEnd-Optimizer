@@ -1,15 +1,14 @@
 /**
- * Chat Floor DOM Containment, Historical `<iframe>` Hibernation Pool & Conflict-Aware Floor Folding
- * Fixes two mobile/heavy-card bottlenecks verified in `public/script.js:1500` & `public/style.css`:
- * 1. SillyTavern's `style.css` (6,465 lines) has 0 `contain:` rules on `.mes`, causing full-chat layout thrash
- *    whenever streaming mutates `.last_mes`.
- * 2. Cards using Tavern Helper status bars/embedded UIs mount live `<iframe>` V8 sub-contexts per floor.
- *    Accumulating 15+ live `<iframe>`s starves mobile Safari/Chrome RAM. This module keeps the latest N floor
- *    iframes live and hibernates older floor iframes into lightweight 1-tap wake placeholders while preserving
- *    100% lossless wake/teardown restoration.
+ * Chat Floor Off-Screen Containment, TavernHelper Render-Depth Synergy & Zero-Pollution Old-Floor Folding (v2)
+ * - ZERO destructive `<iframe>` DOM removal (`replaceWith` removed): 100% compatible with `JS-Slash-Runner`
+ *   Vue `<Teleport defer :to="element">` (`div.TH-render`), `blob:` URL lifecycles, and stateful card scripts!
+ * - Applies `content-visibility: auto` + measured `--st-deo-floor-h` intrinsic height strictly to cold historical
+ *   floors that are NOT active tail floors, NOT in edit mode (`.edit_textarea`), and NOT hosting live `<iframe>`s
+ *   (so iframe `ResizeObserver` never receives `0px` offscreen rects).
+ * - Optional old-floor visual fold mounts its toggle bar inside `.mes_block` BEFORE `.mes_text` (NEVER inside
+ *   `.mes_text`), guaranteeing `mesBlock.find('.mes_text').text()` (`script.js:8142`) is 100% unpolluted.
  */
 
-const HIBERNATED_CLASS = 'st-deo-iframe-hibernated';
 const COLD_FLOOR_CLASS = 'st-deo-cold-floor';
 const FOLDED_FLOOR_CLASS = 'st-deo-folded-floor';
 
@@ -21,10 +20,11 @@ export class ChatDomVirtualizer {
   constructor(getSettingsFn, bridge) {
     this._getSettings = getSettingsFn;
     this._bridge = bridge;
-    /** @type {Map<HTMLElement, { attrs: Array<[string, string]>, height: number, mesId: string }>} */
-    this._hibernatedMap = new Map();
     this._scheduled = false;
     this._rafId = 0;
+    this._timerId = 0;
+    this.coldFloorCount = 0;
+    this.liveIframeCount = 0;
   }
 
   /**
@@ -33,7 +33,13 @@ export class ChatDomVirtualizer {
    * @param {import('./cleanup.js').CleanupRegistry} cleanup
    */
   install(ctx, cleanup) {
-    const schedulePass = () => this.scheduleOptimizePass();
+    const delayedPass = () => {
+      if (this._timerId) clearTimeout(this._timerId);
+      this._timerId = setTimeout(() => {
+        this._timerId = 0;
+        this.scheduleOptimizePass();
+      }, 280);
+    };
 
     const ev = ctx.event_types || {};
     for (const key of [
@@ -42,24 +48,22 @@ export class ChatDomVirtualizer {
       'USER_MESSAGE_RENDERED',
       'MESSAGE_RECEIVED',
       'MESSAGE_DELETED',
+      'MESSAGE_UPDATED',
       'MESSAGE_SWIPED',
       'MORE_MESSAGES_LOADED',
       'GENERATION_ENDED',
     ]) {
       if (ev[key]) {
-        cleanup.listenEvent(ctx.eventSource, ev[key], () => {
-          // Slight delay lets TavernHelper finish mounting the latest floor iframe first
-          setTimeout(schedulePass, 350);
-        });
+        cleanup.listenEvent(ctx.eventSource, ev[key], delayedPass);
       }
     }
 
-    const chatEl = document.getElementById('chat');
+    const chatEl = typeof document !== 'undefined' ? document.getElementById('chat') : null;
     if (chatEl && typeof MutationObserver === 'function') {
       const obs = new MutationObserver((mutations) => {
         for (const m of mutations) {
           if (m.type === 'childList' && (m.addedNodes.length > 0 || m.removedNodes.length > 0)) {
-            schedulePass();
+            this.scheduleOptimizePass();
             break;
           }
         }
@@ -69,214 +73,164 @@ export class ChatDomVirtualizer {
     }
 
     cleanup.add('restore-all-virtualized-dom', () => {
-      if (this._rafId) cancelAnimationFrame(this._rafId);
-      this.wakeAllIframes();
+      if (this._timerId) {
+        clearTimeout(this._timerId);
+        this._timerId = 0;
+      }
+      if (this._rafId) {
+        cancelAnimationFrame(this._rafId);
+        this._rafId = 0;
+      }
+      this._scheduled = false;
       this.clearFloorClasses();
     });
 
-    setTimeout(schedulePass, 600);
+    delayedPass();
   }
 
   scheduleOptimizePass() {
     if (this._scheduled) return;
     this._scheduled = true;
     this._rafId = requestAnimationFrame(() => {
+      this._rafId = 0;
       this._scheduled = false;
       this.runOptimizePass();
     });
   }
 
   runOptimizePass() {
+    if (typeof document === 'undefined') return;
     const cfg = this._getSettings?.() || {};
     const chatEl = document.getElementById('chat');
     if (!chatEl) return;
 
     if (!cfg.enabled) {
-      this.wakeAllIframes();
       this.clearFloorClasses();
       return;
     }
 
     const floors = Array.from(chatEl.querySelectorAll(':scope > .mes'));
     const total = floors.length;
-    if (total === 0) return;
+    if (total === 0) {
+      this.coldFloorCount = 0;
+      this.liveIframeCount = 0;
+      return;
+    }
 
-    const hotFloorTail = Math.max(2, Number(cfg.keepHotFloors) || 4);
-    const liveIframeTail = Math.max(1, Number(cfg.keepLiveIframeFloors) || 2);
-    const autoFoldTail = Math.max(4, Number(cfg.autoFoldOlderThan) || 16);
-
-    // 1. CSS Containment on older floors (never touch last hotFloorTail floors)
+    const rawHot = typeof cfg.keepHotFloors === 'number' && Number.isFinite(cfg.keepHotFloors) ? Math.round(cfg.keepHotFloors) : 4;
+    const rawFold = typeof cfg.autoFoldOlderThan === 'number' && Number.isFinite(cfg.autoFoldOlderThan) ? Math.round(cfg.autoFoldOlderThan) : 18;
+    const hotFloorTail = Math.max(2, Math.min(20, rawHot));
+    const autoFoldTail = Math.max(4, Math.min(500, rawFold));
     const coldCutoff = Math.max(0, total - hotFloorTail);
+
+    let coldCnt = 0;
+    let iframeCnt = 0;
+
     for (let i = 0; i < total; i++) {
-      const floor = floors[i];
-      const isLast = floor.classList.contains('last_mes') || i >= coldCutoff;
-      if (cfg.enableCssContainment && !isLast) {
-        floor.classList.add(COLD_FLOOR_CLASS);
+      const floor = /** @type {HTMLElement} */ (floors[i]);
+      const mesId = floor.getAttribute('mesid') ?? String(i);
+      const isEditing = Boolean(floor.querySelector('.edit_textarea'));
+      const iframes = floor.querySelectorAll('iframe');
+      const hasLiveIframe = iframes.length > 0;
+      iframeCnt += iframes.length;
+
+      // Apply non-destructive native lazy loading ONLY to standalone non-TavernHelper iframes
+      if (cfg.enableStandaloneIframeLazy && hasLiveIframe) {
+        iframes.forEach((ifr) => {
+          if (!ifr.closest('.TH-render') && !ifr.hasAttribute('loading')) {
+            ifr.setAttribute('loading', 'lazy');
+          }
+        });
+      }
+
+      const isProtected =
+        floor.classList.contains('last_mes') ||
+        i >= coldCutoff ||
+        isEditing ||
+        hasLiveIframe;
+
+      // 1. Safe CSS Containment with measured intrinsic height (never collapses scrollbars or ResizeObservers)
+      if (cfg.enableCssContainment && !isProtected) {
+        if (!floor.classList.contains(COLD_FLOOR_CLASS)) {
+          const measuredH = Math.round(floor.offsetHeight);
+          if (measuredH > 40) {
+            floor.style.setProperty('--st-deo-floor-h', `${measuredH}px`);
+          }
+          floor.classList.add(COLD_FLOOR_CLASS);
+        }
+        coldCnt += 1;
       } else {
         floor.classList.remove(COLD_FLOOR_CLASS);
       }
 
-      // 2. Optional visual folding for very old floors ONLY when third-party `hide` is NOT active
-      const canFold = cfg.enableOldFloorFold && !this._bridge?.peerExtensions?.hideExtension;
-      const shouldFold = canFold && i < Math.max(0, total - autoFoldTail) && !floor.dataset.stDeoUnfolded;
+      // 2. Conflict-aware old-floor visual fold (yields automatically when third-party `hide` is installed)
+      const canFold =
+        Boolean(cfg.enableOldFloorFold) &&
+        !this._bridge?.peerExtensions?.hideExtension &&
+        !isEditing &&
+        !hasLiveIframe;
+      const shouldFold =
+        canFold &&
+        i < Math.max(0, total - autoFoldTail) &&
+        floor.dataset.stDeoUnfolded !== '1';
+
       if (shouldFold) {
-        this._ensureFoldBanner(floor);
+        this._ensureExternalFoldBanner(floor, mesId);
         floor.classList.add(FOLDED_FLOOR_CLASS);
       } else {
         floor.classList.remove(FOLDED_FLOOR_CLASS);
+        const existingBar = floor.querySelector(':scope > .mes_block > .st-deo-fold-bar');
+        if (existingBar && !canFold) {
+          existingBar.remove();
+        } else if (existingBar) {
+          // Keep mesId label synced after deleteMessage re-indexing
+          existingBar.textContent = `已折叠旧楼层 #${mesId}（省渲染） · 点击展开阅读`;
+        }
       }
     }
 
-    // 3. Historical `<iframe>` Hibernation Pool
-    if (!cfg.enableIframeHibernation) {
-      if (this._hibernatedMap.size > 0) this.wakeAllIframes();
-      return;
-    }
-
-    // Identify floors that currently carry either a live iframe or one of our hibernated placeholders
-    const floorsWithEmbeds = floors.filter((f) =>
-      f.querySelector('iframe, .' + HIBERNATED_CLASS)
-    );
-
-    const wakeStartIdx = Math.max(0, floorsWithEmbeds.length - liveIframeTail);
-    for (let idx = 0; idx < floorsWithEmbeds.length; idx++) {
-      const floor = floorsWithEmbeds[idx];
-      const isProtectedRecent = idx >= wakeStartIdx || floor.classList.contains('last_mes') || floor.dataset.stDeoIframePinned === '1';
-      if (isProtectedRecent) {
-        this._wakeFloorIframes(floor);
-      } else {
-        this._hibernateFloorIframes(floor, Boolean(cfg.compactHibernatedIframe));
-      }
-    }
-  }
-
-  _ensureFoldBanner(floor) {
-    if (floor.querySelector('.st-deo-fold-bar')) return;
-    const mesId = floor.getAttribute('mesid') ?? '?';
-    const bar = document.createElement('button');
-    bar.type = 'button';
-    bar.className = 'st-deo-fold-bar';
-    bar.textContent = `已折叠旧楼层 #${mesId}（省渲染） · 点击展开阅读`;
-    bar.addEventListener('click', () => {
-      floor.dataset.stDeoUnfolded = '1';
-      floor.classList.remove(FOLDED_FLOOR_CLASS);
-    });
-    const block = floor.querySelector('.mes_block') || floor;
-    block.insertBefore(bar, block.firstChild);
+    this.coldFloorCount = coldCnt;
+    this.liveIframeCount = iframeCnt;
   }
 
   /**
-   * Hibernate live iframes inside a single `.mes` floor.
+   * Mount fold bar strictly OUTSIDE `.mes_text` (as a preceding sibling inside `.mes_block`)
+   * so `mesBlock.find('.mes_text').text()` (`script.js:8142`) is never polluted!
    * @param {HTMLElement} floor
-   * @param {boolean} compactMode
+   * @param {string} mesId
    */
-  _hibernateFloorIframes(floor, compactMode) {
-    const iframes = Array.from(floor.querySelectorAll('.mes_text iframe, .mes_block iframe'));
-    const mesId = floor.getAttribute('mesid') || '?';
+  _ensureExternalFoldBanner(floor, mesId) {
+    const mesBlock = floor.querySelector(':scope > .mes_block');
+    const mesText = mesBlock?.querySelector(':scope > .mes_text');
+    if (!mesBlock || !mesText) return;
 
-    for (const iframe of iframes) {
-      if (!(iframe instanceof HTMLIFrameElement)) continue;
-      // Skip tiny/invisible tracking or helper frames if any without src/srcdoc
-      const hasPayload = iframe.hasAttribute('srcdoc') || iframe.hasAttribute('src');
-      if (!hasPayload) continue;
-
-      const measuredHeight = Math.max(48, Math.round(iframe.getBoundingClientRect().height || iframe.offsetHeight || 180));
-      /** @type {Array<[string, string]>} */
-      const attrs = [];
-      for (const attr of Array.from(iframe.attributes)) {
-        attrs.push([attr.name, attr.value]);
-      }
-
-      const placeholder = document.createElement('div');
-      placeholder.className = HIBERNATED_CLASS;
-      placeholder.dataset.mesid = mesId;
-      if (!compactMode) {
-        placeholder.style.minHeight = `${Math.min(measuredHeight, 420)}px`;
-      }
-
-      const label = document.createElement('span');
-      label.className = 'st-deo-hib-label';
-      label.textContent = `⚡ 第 #${mesId} 楼历史内嵌面板已休眠（释放内存 · 原高 ${measuredHeight}px）`;
-
-      const wakeBtn = document.createElement('button');
-      wakeBtn.type = 'button';
-      wakeBtn.className = 'st-deo-hib-btn';
-      wakeBtn.textContent = '点击唤醒';
-      wakeBtn.addEventListener('click', () => {
-        floor.dataset.stDeoIframePinned = '1';
-        this._wakeSinglePlaceholder(placeholder);
+    let bar = /** @type {HTMLButtonElement | null} */ (
+      mesBlock.querySelector(':scope > .st-deo-fold-bar')
+    );
+    const labelText = `已折叠旧楼层 #${mesId}（省渲染） · 点击展开阅读`;
+    if (!bar) {
+      bar = document.createElement('button');
+      bar.type = 'button';
+      bar.className = 'st-deo-fold-bar';
+      bar.addEventListener('click', () => {
+        floor.dataset.stDeoUnfolded = '1';
+        floor.classList.remove(FOLDED_FLOOR_CLASS);
       });
-
-      placeholder.append(label, wakeBtn);
-      this._hibernatedMap.set(placeholder, { attrs, height: measuredHeight, mesId });
-      iframe.replaceWith(placeholder);
+      mesBlock.insertBefore(bar, mesText);
     }
-  }
-
-  _wakeFloorIframes(floor) {
-    const placeholders = Array.from(floor.querySelectorAll('.' + HIBERNATED_CLASS));
-    for (const ph of placeholders) {
-      this._wakeSinglePlaceholder(ph);
-    }
-  }
-
-  _wakeSinglePlaceholder(placeholder) {
-    const record = this._hibernatedMap.get(placeholder);
-    if (!record) return;
-    const iframe = document.createElement('iframe');
-    for (const [name, val] of record.attrs) {
-      try {
-        iframe.setAttribute(name, val);
-      } catch {
-        // Ignore invalid attribute edge cases
-      }
-    }
-    this._hibernatedMap.delete(placeholder);
-    if (placeholder.isConnected) {
-      placeholder.replaceWith(iframe);
-    }
-  }
-
-  /**
-   * Force-hibernate all eligible historical iframes immediately and return total hibernated count.
-   * @returns {number}
-   */
-  hibernateNow() {
-    this.runOptimizePass();
-    return this.hibernatedCount;
-  }
-
-  /**
-   * Wake every hibernated iframe across the chat (lossless teardown).
-   * @returns {number}
-   */
-  wakeAllIframes() {
-    const count = this._hibernatedMap.size;
-    for (const ph of Array.from(this._hibernatedMap.keys())) {
-      this._wakeSinglePlaceholder(ph);
-    }
-    this._hibernatedMap.clear();
-    document.querySelectorAll('#chat .mes[data-st-deo-iframe-pinned]').forEach((el) => {
-      delete el.dataset.stDeoIframePinned;
-    });
-    return count;
+    bar.textContent = labelText;
   }
 
   clearFloorClasses() {
-    document.querySelectorAll('#chat .mes').forEach((el) => {
-      el.classList.remove(COLD_FLOOR_CLASS, FOLDED_FLOOR_CLASS);
-      delete el.dataset.stDeoUnfolded;
+    if (typeof document === 'undefined') return;
+    document.querySelectorAll('#chat > .mes').forEach((el) => {
+      if (el instanceof HTMLElement) {
+        el.classList.remove(COLD_FLOOR_CLASS, FOLDED_FLOOR_CLASS);
+        el.style.removeProperty('--st-deo-floor-h');
+        delete el.dataset.stDeoUnfolded;
+      }
     });
     document.querySelectorAll('#chat .st-deo-fold-bar').forEach((el) => el.remove());
-  }
-
-  get hibernatedCount() {
-    // Prune detached placeholders from chat switches
-    for (const ph of Array.from(this._hibernatedMap.keys())) {
-      if (!ph.isConnected) {
-        this._hibernatedMap.delete(ph);
-      }
-    }
-    return this._hibernatedMap.size;
+    this.coldFloorCount = 0;
   }
 }

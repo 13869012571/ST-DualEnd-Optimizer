@@ -1,17 +1,18 @@
 /* ==========================================================================
-   ST-DualEnd-Optimizer (星枢 · 酒馆双端优化引擎)
+   ST-DualEnd-Optimizer v1.1.0 (星枢 · 酒馆双端优化引擎)
    Scoped under `.st-deo-*` and opt-in `body.st-deo-*` classes.
    ========================================================================== */
 
-/* 1. Off-screen Chat Floor CSS Containment (excludes active last floors) */
+/* 1. Off-screen Chat Floor CSS Containment with Measured Intrinsic Fallback */
 #chat > .mes.st-deo-cold-floor {
   content-visibility: auto;
-  contain-intrinsic-size: auto 340px;
+  contain-intrinsic-size: auto var(--st-deo-floor-h, 340px);
   contain: layout style;
 }
 
-/* 2. Conflict-aware old-floor visual fold (only when third-party `hide` is absent) */
+/* 2. Conflict-aware old-floor visual fold (toggle bar lives OUTSIDE `.mes_text`) */
 #chat > .mes.st-deo-folded-floor .mes_text,
+#chat > .mes.st-deo-folded-floor .mes_reasoning_details,
 #chat > .mes.st-deo-folded-floor .mes_reasoning_wrapper {
   display: none !important;
 }
@@ -27,58 +28,42 @@
   color: inherit;
   font-size: 12px;
   text-align: left;
+  user-select: none;
   cursor: pointer;
 }
 
-#chat > .mes.st-deo-folded-floor .st-deo-fold-bar {
+#chat > .mes.st-deo-folded-floor > .mes_block > .st-deo-fold-bar {
   display: block;
 }
 
-/* 3. Hibernated Historical `<iframe>` Placeholder */
-.st-deo-iframe-hibernated {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin: 8px 0;
-  padding: 10px 14px;
-  border-radius: 10px;
-  border: 1px solid rgba(140, 165, 210, 0.35);
-  background: linear-gradient(135deg, rgba(22, 29, 46, 0.88), rgba(34, 44, 68, 0.88));
-  color: #e2e8f0;
-  font-size: 12.5px;
-  box-sizing: border-box;
+/* 3. Mobile GPU Fill-Rate Offload (covers all 26 backdrop-filter declarations in SillyTavern public/style.css) */
+body.st-deo-gpu-lite {
+  --SmartThemeBlurStrength: 0px !important;
 }
 
-.st-deo-hib-label {
-  opacity: 0.92;
-  line-height: 1.4;
-}
-
-.st-deo-hib-btn {
-  padding: 5px 12px;
-  border-radius: 6px;
-  border: 1px solid rgba(212, 180, 118, 0.6);
-  background: rgba(212, 180, 118, 0.18);
-  color: #f8e3b4;
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.st-deo-hib-btn:hover {
-  background: rgba(212, 180, 118, 0.32);
-}
-
-/* 4. Mobile GPU Fill-Rate Offload (disables SillyTavern's 26 expensive backdrop-filter blurs) */
-body.st-deo-gpu-lite #top-settings-holder,
-body.st-deo-gpu-lite .drawer-content,
-body.st-deo-gpu-lite #sheld,
+body.st-deo-gpu-lite #top-bar,
+body.st-deo-gpu-lite #chat,
 body.st-deo-gpu-lite #send_form,
+body.st-deo-gpu-lite #options,
+body.st-deo-gpu-lite #extensionsMenu,
 body.st-deo-gpu-lite .popup,
+body.st-deo-gpu-lite .popup .popper-modal,
 body.st-deo-gpu-lite .dialogue_popup,
+body.st-deo-gpu-lite .autoComplete,
+body.st-deo-gpu-lite .autoComplete-details,
+body.st-deo-gpu-lite #shadow_popup,
+body.st-deo-gpu-lite #shadow_character_popup,
+body.st-deo-gpu-lite #character_popup,
+body.st-deo-gpu-lite #character_popup_ok,
+body.st-deo-gpu-lite #shadow_select_chat_popup,
+body.st-deo-gpu-lite .ui-widget-content,
+body.st-deo-gpu-lite .list-group,
+body.st-deo-gpu-lite .drawer-content,
+body.st-deo-gpu-lite .draggable,
+body.st-deo-gpu-lite .info-block,
+body.st-deo-gpu-lite #groupMemberListPopout,
+body.st-deo-gpu-lite #summaryExtensionPopout,
+body.st-deo-gpu-lite #top-settings-holder,
 body.st-deo-gpu-lite #left-nav-panel,
 body.st-deo-gpu-lite #right-nav-panel,
 body.st-deo-gpu-lite #movingDivs > div {
@@ -86,17 +71,7 @@ body.st-deo-gpu-lite #movingDivs > div {
   backdrop-filter: none !important;
 }
 
-/* 5. Mobile Virtual Keyboard Dynamic Viewport Stabilization */
-@supports (height: 100dvh) {
-  @media (max-width: 1000px) {
-    body.st-deo-mobile-dvh {
-      height: 100dvh;
-      max-height: 100dvh;
-    }
-  }
-}
-
-/* 6. Extension Settings Panel */
+/* 4. Extension Settings Panel */
 .st-deo-settings-box {
   display: flex;
   flex-direction: column;
@@ -174,7 +149,7 @@ body.st-deo-gpu-lite #movingDivs > div {
   opacity: 0.7;
 }
 
-/* 7. Fast Virtualized Worldbook Inspector Modal */
+/* 5. Fast Virtualized Worldbook Inspector Modal */
 .st-deo-modal-backdrop {
   position: fixed;
   inset: 0;
@@ -390,11 +365,11 @@ body.st-deo-gpu-lite #movingDivs > div {
   color: #94a3b8;
 }
 
-/* 8. Mobile Floating Quick Pill (Bottom-Left Default) */
+/* 6. Mobile Floating Quick Pill (Safe-Area & Send-Bar Aware) */
 .st-deo-quickbar {
   position: fixed;
   left: 12px;
-  bottom: 74px;
+  bottom: calc(74px + env(safe-area-inset-bottom, 0px));
   z-index: 3100;
   display: flex;
   flex-direction: column-reverse;

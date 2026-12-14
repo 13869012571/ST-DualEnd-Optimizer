@@ -1,18 +1,15 @@
 /**
- * Dual-End Compatibility Bridge (Local Windows/Mac <-> Cloud Linux + BaiBaoKu).
- * - Probes whether server plugin `sillytavern-baibaoku` (/api/plugins/baibaoku/v1) is active.
- * - Provides unified off-settings KV storage (BaiBaoKu SQLite when available, IndexedDB fallback locally)
- *   so extension caches never bloat SillyTavern's `settings.json`.
- * - Audits `settings.json` payload weight (`oai_settings` & `extension_settings`) and peer extensions.
+ * Dual-End Compatibility Bridge (v2 Hardened)
+ * - ZERO automatic boot-time requests to `/api/plugins/baibaoku/...` (eliminates red 404 console spam on Local ST!).
+ * - Manual/cached probe requires strict HTTP `200 OK` + `Content-Type: application/json` + parsed JSON object
+ *   (eliminates 400/401/405 reverse-proxy/auth false positives).
+ * - Exposes `destroyLocalIdb()` for deterministic `cleanExtension()` uninstall cleanup.
  */
 
-const IDB_NAME = 'st_dual_end_optimizer_kv_v1';
+export const IDB_NAME = 'st_dual_end_optimizer_kv_v1';
 const IDB_STORE = 'kv';
+const PROBE_CACHE_KEY = 'baibaoku_probe_v2';
 
-/**
- * Open local IndexedDB fallback store.
- * @returns {Promise<IDBDatabase>}
- */
 function openLocalIdb() {
   return new Promise((resolve, reject) => {
     if (typeof indexedDB === 'undefined') {
@@ -80,6 +77,27 @@ async function idbDelete(fullKey) {
 }
 
 /**
+ * Delete the extension's IndexedDB database on `clean` / uninstall.
+ * @returns {Promise<void>}
+ */
+export function destroyLocalIdb() {
+  return new Promise((resolve) => {
+    if (typeof indexedDB === 'undefined') {
+      resolve();
+      return;
+    }
+    try {
+      const req = indexedDB.deleteDatabase(IDB_NAME);
+      req.onsuccess = () => resolve();
+      req.onerror = () => resolve();
+      req.onblocked = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+/**
  * Safely estimate serialized UTF-8 JSON byte size without crashing on circular refs.
  * @param {any} obj
  * @returns {number}
@@ -116,6 +134,35 @@ export function formatBytes(bytes) {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+/**
+ * Validate whether an HTTP response strictly proves `sillytavern-baibaoku` JSON API is mounted and online.
+ * Never treats 400/401/403/404/405/500 gateway responses as positive.
+ * @param {Response} res
+ * @returns {Promise<{ online: boolean, version: string | null }>}
+ */
+export async function verifyBaiBaoKuResponse(res) {
+  if (!res || res.status !== 200) {
+    return { online: false, version: null };
+  }
+  const ctype = String(res.headers?.get('content-type') || '').toLowerCase();
+  if (!ctype.includes('application/json')) {
+    return { online: false, version: null };
+  }
+  try {
+    const data = await res.json();
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return { online: false, version: null };
+    }
+    const ver = data.version || data.pluginVersion || (data.ok === true || data.status === 'ok' ? 'online' : null);
+    if (!ver && !('plugin' in data) && !('name' in data) && !('databases' in data)) {
+      return { online: false, version: null };
+    }
+    return { online: true, version: String(ver || 'online') };
+  } catch {
+    return { online: false, version: null };
+  }
+}
+
 export class DualEndCompatBridge {
   /**
    * @param {() => any} getContextFn
@@ -124,6 +171,7 @@ export class DualEndCompatBridge {
     this._getContext = getContextFn;
     this.baibaokuOnline = false;
     this.baibaokuVersion = null;
+    this.baibaokuProbedAt = null;
     this.storageBackend = 'indexeddb';
     this.peerExtensions = {
       tavernHelper: false,
@@ -140,9 +188,11 @@ export class DualEndCompatBridge {
   }
 
   /**
-   * Probe host capabilities, peer extensions, and BaiBaoKu server plugin availability.
+   * Refresh environment capabilities. By default (`manualNetworkProbe = false`), performs ZERO network calls
+   * so Local SillyTavern never logs a 404 in DevTools.
+   * @param {{ manualNetworkProbe?: boolean }} [options]
    */
-  async probeEnvironment() {
+  async probeEnvironment({ manualNetworkProbe = false } = {}) {
     const ctx = this._getContext?.() || {};
     this.hasMessageFormatter = Boolean(ctx.messageFormatter && typeof ctx.messageFormatter.addHook === 'function');
     this.isMobileDevice = Boolean(
@@ -152,76 +202,77 @@ export class DualEndCompatBridge {
 
     const extSettings = ctx.extensionSettings || {};
     const win = typeof window !== 'undefined' ? window : {};
+    const hasDoc = typeof document !== 'undefined';
 
     this.peerExtensions = {
       tavernHelper: Boolean(win.TavernHelper || extSettings.tavern_helper),
-      promptTemplate: Boolean(extSettings.EjsTemplate || document.querySelector('script[src*="ST-Prompt-Template"]')),
+      promptTemplate: Boolean(extSettings.EjsTemplate || (hasDoc && document.querySelector('script[src*="ST-Prompt-Template"]'))),
       baibaiBook: Boolean(win.bbs_generateInterceptor || extSettings.baibai_book),
       baibaiImage: Boolean(extSettings.baibai_image),
-      baibaiTools: Boolean(extSettings.baibai_tools || document.querySelector('script[src*="ST-BaiBai-Tools"]')),
+      baibaiTools: Boolean(extSettings.baibai_tools || (hasDoc && document.querySelector('script[src*="ST-BaiBai-Tools"]'))),
       hideExtension: Boolean(
         extSettings.hide ||
         extSettings.hide_helper ||
-        document.querySelector('script[src*="/hide/"]')
+        (hasDoc && document.querySelector('script[src*="/hide/"]'))
       ),
       quickReply: Boolean(extSettings.quickReplyV2 || extSettings.quickReply),
     };
 
-    this.baibaokuOnline = await this._probeBaiBaoKu(ctx);
-    this.storageBackend = this.baibaokuOnline ? 'baibaoku+idb' : 'indexeddb';
+    if (manualNetworkProbe) {
+      const result = await this._probeBaiBaoKuExplicit(ctx);
+      this.baibaokuOnline = result.online;
+      this.baibaokuVersion = result.version;
+      this.baibaokuProbedAt = new Date().toISOString();
+      await this.kvSet('__meta__', PROBE_CACHE_KEY, {
+        online: this.baibaokuOnline,
+        version: this.baibaokuVersion,
+        probedAt: this.baibaokuProbedAt,
+      });
+    } else if (this.baibaokuProbedAt === null) {
+      const cached = await this.kvGet('__meta__', PROBE_CACHE_KEY);
+      if (cached && typeof cached === 'object') {
+        this.baibaokuOnline = Boolean(cached.online);
+        this.baibaokuVersion = cached.version || null;
+        this.baibaokuProbedAt = cached.probedAt || null;
+      }
+    }
+
+    this.storageBackend = this.baibaokuOnline ? 'baibaoku-detected+idb' : 'indexeddb';
     return this.getDiagnostics();
   }
 
   /**
-   * Non-intrusive probe against `/api/plugins/baibaoku/v1` endpoints.
+   * Explicit user-triggered probe against `/api/plugins/baibaoku/v1`.
    * @param {any} ctx
-   * @returns {Promise<boolean>}
+   * @returns {Promise<{ online: boolean, version: string | null }>}
    */
-  async _probeBaiBaoKu(ctx) {
-    if (typeof fetch !== 'function') return false;
+  async _probeBaiBaoKuExplicit(ctx) {
+    if (typeof fetch !== 'function') return { online: false, version: null };
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 1800);
+    const timer = setTimeout(() => controller.abort(), 2000);
     try {
       const headers = typeof ctx.getRequestHeaders === 'function' ? ctx.getRequestHeaders() : {};
-      for (const path of ['/api/plugins/baibaoku/v1/health', '/api/plugins/baibaoku/v1/info', '/api/plugins/baibaoku/v1']) {
-        const res = await fetch(path, {
+      for (const endpoint of ['/api/plugins/baibaoku/v1/health', '/api/plugins/baibaoku/v1/info']) {
+        const res = await fetch(endpoint, {
           method: 'GET',
           headers,
           signal: controller.signal,
           cache: 'no-store',
         });
         if (res.status === 404) {
-          return false;
+          return { online: false, version: null };
         }
-        if (res.ok) {
-          try {
-            const data = await res.clone().json();
-            this.baibaokuVersion = data?.version || data?.pluginVersion || 'online';
-          } catch {
-            this.baibaokuVersion = 'online';
-          }
-          return true;
-        }
-        // A 400/401/405 under /api/plugins/baibaoku/v1 still proves the Express router is mounted!
-        if ([400, 401, 405].includes(res.status)) {
-          this.baibaokuVersion = 'mounted';
-          return true;
-        }
+        const checked = await verifyBaiBaoKuResponse(res);
+        if (checked.online) return checked;
       }
-      return false;
+      return { online: false, version: null };
     } catch {
-      return false;
+      return { online: false, version: null };
     } finally {
       clearTimeout(timer);
     }
   }
 
-  /**
-   * Unified dual-end key-value read (never touches `settings.json`).
-   * @param {string} namespace
-   * @param {string} key
-   * @returns {Promise<any>}
-   */
   async kvGet(namespace, key) {
     const fullKey = `${namespace}::${key}`;
     try {
@@ -233,12 +284,6 @@ export class DualEndCompatBridge {
     return this._memoryFallback.get(fullKey) ?? null;
   }
 
-  /**
-   * Unified dual-end key-value write (never bloats `settings.json`).
-   * @param {string} namespace
-   * @param {string} key
-   * @param {any} value
-   */
   async kvSet(namespace, key, value) {
     const fullKey = `${namespace}::${key}`;
     this._memoryFallback.set(fullKey, value);
@@ -250,11 +295,6 @@ export class DualEndCompatBridge {
     return true;
   }
 
-  /**
-   * Unified dual-end key-value remove.
-   * @param {string} namespace
-   * @param {string} key
-   */
   async kvRemove(namespace, key) {
     const fullKey = `${namespace}::${key}`;
     this._memoryFallback.delete(fullKey);
@@ -266,32 +306,30 @@ export class DualEndCompatBridge {
     return true;
   }
 
-  /**
-   * Measure `oai_settings` and `extension_settings` payload weight to explain save lag.
-   */
   measureSettingsWeight() {
     const ctx = this._getContext?.() || {};
     const oaiBytes = estimateJsonBytes(ctx.chatCompletionSettings);
     const extBytes = estimateJsonBytes(ctx.extensionSettings);
-    const presetExtBytes = estimateJsonBytes(ctx.chatCompletionSettings?.extensions);
     const thPresetBytes = estimateJsonBytes(ctx.chatCompletionSettings?.extensions?.tavern_helper);
+    const thRenderDepth =
+      ctx.extensionSettings?.tavern_helper?.iframe_render?.depth ??
+      ctx.extensionSettings?.tavern_helper?.render?.depth ??
+      null;
     return {
       oaiBytes,
       extBytes,
-      presetExtBytes,
       thPresetBytes,
+      thRenderDepth,
       totalEstimatedBytes: oaiBytes + extBytes,
     };
   }
 
-  /**
-   * Return structured dual-end diagnostics snapshot.
-   */
   getDiagnostics() {
     const weight = this.measureSettingsWeight();
     return {
       baibaokuOnline: this.baibaokuOnline,
       baibaokuVersion: this.baibaokuVersion,
+      baibaokuProbedAt: this.baibaokuProbedAt,
       storageBackend: this.storageBackend,
       hasMessageFormatter: this.hasMessageFormatter,
       isMobileDevice: this.isMobileDevice,

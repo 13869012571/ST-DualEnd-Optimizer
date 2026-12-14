@@ -1,10 +1,17 @@
 /**
- * ST-DualEnd-Optimizer (星枢 · 酒馆双端兼容与性能优化引擎)
+ * ST-DualEnd-Optimizer v1.1.0 (星枢 · 酒馆双端兼容与性能优化引擎)
  * Browser-side SillyTavern UI Extension for Local (Windows/macOS) & Cloud (Linux + BaiBaoKu) parity.
+ *
+ * Lifecycle Contract (`sillytavern-extension-dev`):
+ * - `activateExtension()`: strictly synchronous; attaches cancellable one-shot `APP_READY` bootstrap without blocking ST loader.
+ * - `disableExtension()`: increments lifecycle epoch, cancels pending boot hooks/timers, deterministically unwinds DOM,
+ *   observers, listeners, body classes, and bypasses fetch/formatter while preserving user settings in `extensionSettings`.
+ * - `cleanExtension()`: calls `disableExtension()`, deletes `extensionSettings[EXTENSION_NAMESPACE]`, triggers
+ *   `saveSettingsDebounced()`, and deletes the extension's IndexedDB database (`destroyLocalIdb()`).
  */
 
 import { CleanupRegistry } from './src/cleanup.js';
-import { DualEndCompatBridge, formatBytes } from './src/compat-bridge.js';
+import { DualEndCompatBridge, destroyLocalIdb, formatBytes } from './src/compat-bridge.js';
 import { NetworkSaveOptimizer } from './src/network-optimizer.js';
 import { ChatDomVirtualizer } from './src/dom-virtualizer.js';
 import { StreamAndGpuStabilizer } from './src/stream-gpu-stabilizer.js';
@@ -12,6 +19,7 @@ import { FastWorldbookInspector } from './src/worldbook-inspector.js';
 import { MobileQuickBar } from './src/mobile-quickbar.js';
 
 export const EXTENSION_NAMESPACE = 'st_dual_end_optimizer';
+const MAX_HOT_FLOORS = 20;
 
 export const DEFAULT_SETTINGS = Object.freeze({
   enabled: true,
@@ -19,23 +27,42 @@ export const DEFAULT_SETTINGS = Object.freeze({
   enableSettingsDedupe: true,
   gzipMinKb: 128,
   enableCssContainment: true,
-  enableIframeHibernation: true,
-  keepLiveIframeFloors: 2,
   keepHotFloors: 4,
-  compactHibernatedIframe: true,
+  enableStandaloneIframeLazy: true,
   enableOldFloorFold: false,
   autoFoldOlderThan: 18,
   enableStreamStabilizer: true,
   enableGpuBlurOffload: true,
-  enableMobileViewportFix: true,
-  enableWorldInfoGuard: true,
   enableMobileQuickBar: true,
 });
+
+/**
+ * Escape untrusted string for safe HTML interpolation.
+ * @param {any} raw
+ * @returns {string}
+ */
+export function escapeHtml(raw) {
+  return String(raw ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 /** @type {CleanupRegistry | null} */
 let activeCleanup = null;
 /** @type {boolean} */
 let booted = false;
+/** @type {boolean} */
+let explicitlyDisabled = false;
+/** @type {number} */
+let lifecycleEpoch = 0;
+/** @type {(() => void) | null} */
+let detachAppReadyFn = null;
+/** @type {any} */
+let pendingBootTimer = 0;
+
 /** @type {DualEndCompatBridge | null} */
 let bridgeInstance = null;
 /** @type {NetworkSaveOptimizer | null} */
@@ -56,17 +83,67 @@ function getHostContext() {
   return null;
 }
 
+export const NUMERIC_BOUNDS = Object.freeze({
+  gzipMinKb: { min: 16, max: 4096, fallback: 128 },
+  keepHotFloors: { min: 2, max: MAX_HOT_FLOORS, fallback: 4 },
+  autoFoldOlderThan: { min: 4, max: 500, fallback: 18 },
+});
+
 /**
- * Merge defaults non-destructively into `extensionSettings[EXTENSION_NAMESPACE]`.
+ * Parse and clamp a numeric setting; rejects null/boolean/empty-string/array/NaN back to `bounds.fallback`.
+ * @param {any} val
+ * @param {{ min: number, max: number, fallback: number }} bounds
+ * @returns {number}
+ */
+export function normalizeNumericSetting(val, bounds) {
+  let num = NaN;
+  if (typeof val === 'number') {
+    num = val;
+  } else if (typeof val === 'string' && val.trim() !== '') {
+    num = Number(val);
+  }
+  if (!Number.isFinite(num)) {
+    return bounds.fallback;
+  }
+  return Math.max(bounds.min, Math.min(bounds.max, Math.round(num)));
+}
+
+/**
+ * Validate, coerce, and clamp known settings keys into `target` without stripping unknown user fields.
+ * @param {any} incoming
+ * @param {Record<string, any>} target
+ * @returns {Record<string, any>}
+ */
+export function applyValidatedSettings(incoming, target) {
+  if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+    return target;
+  }
+  for (const [k, defVal] of Object.entries(DEFAULT_SETTINGS)) {
+    if (incoming[k] === undefined) continue;
+    if (typeof defVal === 'boolean') {
+      if (typeof incoming[k] === 'boolean') {
+        target[k] = incoming[k];
+      } else if (incoming[k] === 0 || incoming[k] === 1) {
+        target[k] = Boolean(incoming[k]);
+      }
+    } else if (typeof defVal === 'number') {
+      target[k] = normalizeNumericSetting(incoming[k], NUMERIC_BOUNDS[k]);
+    }
+  }
+  return target;
+}
+
+/**
+ * Non-destructive default settings merge & numeric bounds normalization (`extension-contract.md:45`).
  * @param {any} ctx
  * @returns {Record<string, any>}
  */
-function ensureSettings(ctx) {
+export function ensureSettings(ctx) {
   const root = ctx?.extensionSettings;
   if (!root || typeof root !== 'object') {
     return { ...DEFAULT_SETTINGS };
   }
-  if (!root[EXTENSION_NAMESPACE] || typeof root[EXTENSION_NAMESPACE] !== 'object') {
+  if (!root[EXTENSION_NAMESPACE] || typeof root[EXTENSION_NAMESPACE] !== 'object' || Array.isArray(root[EXTENSION_NAMESPACE])) {
     root[EXTENSION_NAMESPACE] = { ...DEFAULT_SETTINGS };
   } else {
     for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
@@ -74,13 +151,13 @@ function ensureSettings(ctx) {
         root[EXTENSION_NAMESPACE][k] = v;
       }
     }
+    applyValidatedSettings({ ...root[EXTENSION_NAMESPACE] }, root[EXTENSION_NAMESPACE]);
   }
   return root[EXTENSION_NAMESPACE];
 }
 
 function getSettings() {
-  const ctx = getHostContext();
-  return ensureSettings(ctx);
+  return ensureSettings(getHostContext());
 }
 
 function persistSettings() {
@@ -91,7 +168,7 @@ function persistSettings() {
 }
 
 /**
- * Render settings drawer panel under `#extensions_settings2` or `#extensions_settings`.
+ * Mount extension drawer inside `#extensions_settings2` or `#extensions_settings`.
  * @param {CleanupRegistry} cleanup
  */
 function mountSettingsUi(cleanup) {
@@ -104,6 +181,7 @@ function mountSettingsUi(cleanup) {
   document.getElementById('st-deo-settings-root')?.remove();
 
   const cfg = getSettings();
+  const safeHotFloors = normalizeNumericSetting(cfg.keepHotFloors, NUMERIC_BOUNDS.keepHotFloors);
   const wrapper = document.createElement('div');
   wrapper.id = 'st-deo-settings-root';
   wrapper.className = 'inline-drawer';
@@ -114,7 +192,7 @@ function mountSettingsUi(cleanup) {
     </div>
     <div class="inline-drawer-content">
       <div class="st-deo-settings-box">
-        <div class="st-deo-env-card" id="st-deo-env-report">正在探测本地 / 云端宿主环境...</div>
+        <div class="st-deo-env-card" id="st-deo-env-report">正在汇总双端运行态诊断...</div>
 
         <label class="st-deo-check">
           <input type="checkbox" data-key="enabled" ${cfg.enabled ? 'checked' : ''} />
@@ -128,19 +206,15 @@ function mountSettingsUi(cleanup) {
           </label>
           <label class="st-deo-check">
             <input type="checkbox" data-key="enableSettingsDedupe" ${cfg.enableSettingsDedupe ? 'checked' : ''} />
-            <span><code>saveSettings</code> 指纹去重与并发合并防堵</span>
+            <span><code>saveSettings</code> 真实落盘批次共享与指纹去重</span>
           </label>
           <label class="st-deo-check">
             <input type="checkbox" data-key="enableCssContainment" ${cfg.enableCssContainment ? 'checked' : ''} />
-            <span>历史楼层 CSS 渲染隔离（<code>content-visibility</code>）</span>
+            <span>历史纯文本楼层离屏渲染隔离（<code>content-visibility</code>）</span>
           </label>
           <label class="st-deo-check">
-            <input type="checkbox" data-key="enableIframeHibernation" ${cfg.enableIframeHibernation ? 'checked' : ''} />
-            <span>旧楼层状态栏 <code>&lt;iframe&gt;</code> 自动休眠池</span>
-          </label>
-          <label class="st-deo-check">
-            <input type="checkbox" data-key="compactHibernatedIframe" ${cfg.compactHibernatedIframe ? 'checked' : ''} />
-            <span>休眠面板收拢为紧凑唤醒条</span>
+            <input type="checkbox" data-key="enableStandaloneIframeLazy" ${cfg.enableStandaloneIframeLazy ? 'checked' : ''} />
+            <span>非助手托管独立外置 <code>&lt;iframe&gt;</code> 原生懒加载</span>
           </label>
           <label class="st-deo-check">
             <input type="checkbox" data-key="enableStreamStabilizer" ${cfg.enableStreamStabilizer ? 'checked' : ''} />
@@ -151,16 +225,8 @@ function mountSettingsUi(cleanup) {
             <span>卸载酒馆 26 层毛玻璃模糊（大幅降低手机发热掉帧）</span>
           </label>
           <label class="st-deo-check">
-            <input type="checkbox" data-key="enableMobileViewportFix" ${cfg.enableMobileViewportFix ? 'checked' : ''} />
-            <span>移动端软键盘 <code>100dvh</code> 动态视口修正</span>
-          </label>
-          <label class="st-deo-check">
-            <input type="checkbox" data-key="enableWorldInfoGuard" ${cfg.enableWorldInfoGuard ? 'checked' : ''} />
-            <span>原生世界书大分页防爆锁（自动限流 25 条/页）</span>
-          </label>
-          <label class="st-deo-check">
             <input type="checkbox" data-key="enableOldFloorFold" ${cfg.enableOldFloorFold ? 'checked' : ''} />
-            <span>超长历史楼层视觉折叠（已装 <code>hide</code> 时自动礼让）</span>
+            <span>超长历史楼层外部折叠条（已装 <code>hide</code> 时自动礼让）</span>
           </label>
           <label class="st-deo-check">
             <input type="checkbox" data-key="enableMobileQuickBar" ${cfg.enableMobileQuickBar ? 'checked' : ''} />
@@ -169,15 +235,15 @@ function mountSettingsUi(cleanup) {
         </div>
 
         <div class="st-deo-num-row">
-          <span>保留最近几楼的活 <code>&lt;iframe&gt;</code> 状态栏不休眠：</span>
-          <input type="number" class="text_pole" min="1" max="10" data-num-key="keepLiveIframeFloors" value="${Number(cfg.keepLiveIframeFloors) || 2}" />
+          <span>保留末尾几层活跃热楼层不做离屏隔离：</span>
+          <input type="number" class="text_pole" min="2" max="${MAX_HOT_FLOORS}" data-num-key="keepHotFloors" value="${safeHotFloors}" />
         </div>
 
         <div class="st-deo-actions">
           <button type="button" class="st-deo-btn" id="st-deo-open-wb">📖 打开巨型世界书速查台</button>
-          <button type="button" class="st-deo-btn" id="st-deo-hib-now">🧊 立即休眠旧帧</button>
-          <button type="button" class="st-deo-btn" id="st-deo-wake-all">☀ 唤醒全部面板</button>
-          <button type="button" class="st-deo-btn" id="st-deo-refresh-diag">🔄 刷新双端诊断</button>
+          <button type="button" class="st-deo-btn" id="st-deo-probe-bbk">☁ 探测云端 BaiBaoKu 插件</button>
+          <button type="button" class="st-deo-btn" id="st-deo-fix-wip" hidden>🛡 重置世界书分页为安全值(25)</button>
+          <button type="button" class="st-deo-btn" id="st-deo-refresh-diag">🔄 刷新诊断</button>
           <button type="button" class="st-deo-btn" id="st-deo-export-cfg">⬇ 导出双端配置</button>
           <button type="button" class="st-deo-btn" id="st-deo-import-cfg">⬆ 导入双端配置</button>
           <input type="file" id="st-deo-import-file" accept=".json,application/json" hidden />
@@ -189,31 +255,51 @@ function mountSettingsUi(cleanup) {
   hostContainer.appendChild(wrapper);
   cleanup.add('remove-settings-panel', () => wrapper.remove());
 
-  const refreshDiagnosticsCard = async () => {
+  const refreshDiagnosticsCard = () => {
+    if (!wrapper.isConnected || !bridgeInstance) return;
     const card = wrapper.querySelector('#st-deo-env-report');
-    if (!card || !bridgeInstance) return;
+    if (!card) return;
     const diag = bridgeInstance.getDiagnostics();
     const net = netOptInstance?.stats;
-    const hibCnt = virtualizerInstance?.hibernatedCount ?? 0;
+    const coldCnt = virtualizerInstance?.coldFloorCount ?? 0;
+    const liveIfr = virtualizerInstance?.liveIframeCount ?? 0;
+    const wiPerPage = wbInspectorInstance?.getNativePerPage() ?? 0;
 
-    const endLabel = diag.baibaokuOnline
-      ? `☁ 云端增强态（检测到 BaiBaoKu ${diag.baibaokuVersion || 'online'}）`
-      : '💻 本地独立态（未装 BaiBaoKu · 已启用 IndexedDB 零膨胀存储桥）';
+    const wipBtn = /** @type {HTMLButtonElement | null} */ (wrapper.querySelector('#st-deo-fix-wip'));
+    if (wipBtn) {
+      wipBtn.hidden = !(wiPerPage > 50);
+    }
+
+    let endLabel = '💻 本地/标准态（默认零 404 静默模式 · 使用 IndexedDB 独立存储桥）';
+    if (diag.baibaokuOnline) {
+      endLabel = `☁ 云端增强态（已确认 BaiBaoKu ${escapeHtml(diag.baibaokuVersion || 'online')} 在线）`;
+    } else if (diag.baibaokuProbedAt) {
+      endLabel = '💻 本地独立态（已探测未装 BaiBaoKu · 使用 IndexedDB 独立存储桥）';
+    }
 
     const peers = Object.entries(diag.peerExtensions)
       .filter(([, on]) => on)
-      .map(([k]) => k)
+      .map(([k]) => escapeHtml(k))
       .join(', ') || '无';
 
     const oaiWarn = diag.settingsWeight.oaiBytes > 2 * 1024 * 1024
-      ? ` <span style="color:#fbbf24;">（预设内嵌脚本偏重：${formatBytes(diag.settingsWeight.thPresetBytes)}，已自动启用 Gzip + 去重护航）</span>`
+      ? ` <span style="color:#fbbf24;">（预设内嵌脚本 ${escapeHtml(formatBytes(diag.settingsWeight.thPresetBytes))}，已由 Gzip + 真实批次去重护航）</span>`
+      : '';
+
+    const thDepthNote = diag.peerExtensions.tavernHelper
+      ? ` · 酒馆助手活帧 <b>${Number(liveIfr) || 0}</b> 个${diag.settingsWeight.thRenderDepth !== null ? `（原生渲染深度=${escapeHtml(diag.settingsWeight.thRenderDepth)}）` : ''}`
+      : '';
+
+    const wipWarn = wiPerPage > 50
+      ? `<div style="color:#f87171;">⚠ 检测到原生世界书每页条数为 <b>${Number(wiPerPage) || 0}</b>，打开巨型世界书易卡死，建议点击下方按钮重置为 25。</div>`
       : '';
 
     card.innerHTML = `
       <div><b>当前运行端：</b>${endLabel}</div>
-      <div><b>设置体积审计：</b><code>oai_settings</code> ${formatBytes(diag.settingsWeight.oaiBytes)} + <code>extension_settings</code> ${formatBytes(diag.settingsWeight.extBytes)}${oaiWarn}</div>
-      <div><b>协同扩展识别：</b>${peers}</div>
-      <div><b>本次会话战果：</b>已压缩请求 ${net?.compressedCount ?? 0} 次 · 拦截重复保存 ${(net?.dedupedSettingsCount ?? 0) + (net?.coalescedSettingsCount ?? 0)} 次 · 累计省流量 <b>${formatBytes(net?.bytesSaved ?? 0)}</b> · 当前休眠旧 <code>&lt;iframe&gt;</code> <b>${hibCnt}</b> 个</div>
+      <div><b>设置体积审计：</b><code>oai_settings</code> ${escapeHtml(formatBytes(diag.settingsWeight.oaiBytes))} + <code>extension_settings</code> ${escapeHtml(formatBytes(diag.settingsWeight.extBytes))}${oaiWarn}</div>
+      <div><b>协同扩展识别：</b>${peers}${thDepthNote}</div>
+      <div><b>本次会话减负：</b>Gzip 压缩 ${Number(net?.compressedCount) || 0} 次 · 合并/拦截冗余保存 ${(Number(net?.dedupedSettingsCount) || 0) + (Number(net?.coalescedSettingsCount) || 0)} 次 · 省流量 <b>${escapeHtml(formatBytes(net?.bytesSaved ?? 0))}</b> · 离屏隔离冷楼层 <b>${Number(coldCnt) || 0}</b> 层</div>
+      ${wipWarn}
     `;
   };
 
@@ -225,14 +311,16 @@ function mountSettingsUi(cleanup) {
     const numKey = target.dataset.numKey;
     if (boolKey) {
       settings[boolKey] = target.checked;
-    } else if (numKey) {
-      settings[numKey] = Math.max(1, Math.min(20, Number(target.value) || 2));
+    } else if (numKey && NUMERIC_BOUNDS[numKey]) {
+      const clamped = normalizeNumericSetting(target.value, NUMERIC_BOUNDS[numKey]);
+      settings[numKey] = clamped;
+      target.value = String(clamped);
     } else {
       return;
     }
     persistSettings();
     streamGpuInstance?.syncBodyClasses();
-    virtualizerInstance?.scheduleOptimizePass();
+    virtualizerInstance?.runOptimizePass();
     quickBarInstance?.syncVisibility();
     refreshDiagnosticsCard();
   });
@@ -241,24 +329,34 @@ function mountSettingsUi(cleanup) {
     wbInspectorInstance?.openModal();
   });
 
-  wrapper.querySelector('#st-deo-hib-now')?.addEventListener('click', () => {
-    virtualizerInstance?.hibernateNow();
-    refreshDiagnosticsCard();
+  wrapper.querySelector('#st-deo-probe-bbk')?.addEventListener('click', async () => {
+    const btn = /** @type {HTMLButtonElement | null} */ (wrapper.querySelector('#st-deo-probe-bbk'));
+    if (btn) btn.disabled = true;
+    try {
+      await bridgeInstance?.probeEnvironment({ manualNetworkProbe: true });
+      refreshDiagnosticsCard();
+    } finally {
+      if (btn && btn.isConnected) btn.disabled = false;
+    }
   });
 
-  wrapper.querySelector('#st-deo-wake-all')?.addEventListener('click', () => {
-    virtualizerInstance?.wakeAllIframes();
-    refreshDiagnosticsCard();
+  wrapper.querySelector('#st-deo-fix-wip')?.addEventListener('click', () => {
+    if (wbInspectorInstance?.resetNativePerPageToSafe()) {
+      globalThis.toastr?.success?.('已将原生世界书每页显示条数重置为 25', '星枢防卡死保护');
+      refreshDiagnosticsCard();
+    }
   });
 
   wrapper.querySelector('#st-deo-refresh-diag')?.addEventListener('click', async () => {
-    await bridgeInstance?.probeEnvironment();
+    await bridgeInstance?.probeEnvironment({ manualNetworkProbe: false });
+    virtualizerInstance?.runOptimizePass();
     refreshDiagnosticsCard();
   });
 
   wrapper.querySelector('#st-deo-export-cfg')?.addEventListener('click', () => {
     const payload = {
       schema: EXTENSION_NAMESPACE,
+      version: '1.1.0',
       exportedAt: new Date().toISOString(),
       settings: { ...getSettings() },
     };
@@ -278,14 +376,19 @@ function mountSettingsUi(cleanup) {
     if (!file) return;
     try {
       const parsed = JSON.parse(await file.text());
-      const incoming = parsed?.settings && typeof parsed.settings === 'object' ? parsed.settings : parsed;
-      const settings = getSettings();
-      for (const k of Object.keys(DEFAULT_SETTINGS)) {
-        if (incoming[k] !== undefined) {
-          settings[k] = incoming[k];
-        }
+      if (!wrapper.isConnected || activeCleanup !== cleanup) return;
+      const incoming = parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.settings && typeof parsed.settings === 'object' && !Array.isArray(parsed.settings)
+        ? parsed.settings
+        : parsed;
+      if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+        throw new Error('Profile root must be a JSON object');
       }
+      const settings = getSettings();
+      applyValidatedSettings(incoming, settings);
       persistSettings();
+      streamGpuInstance?.syncBodyClasses();
+      virtualizerInstance?.runOptimizePass();
+      quickBarInstance?.syncVisibility();
       mountSettingsUi(cleanup);
     } catch (err) {
       console.error('[ST-DualEnd-Optimizer] Invalid profile JSON:', err);
@@ -298,34 +401,42 @@ function mountSettingsUi(cleanup) {
 }
 
 /**
- * Boot runtime subsystems once SillyTavern context is ready.
+ * Asynchronous runtime initialization (guarded by `lifecycleEpoch` against mid-await `disableExtension()` races).
  */
-async function bootRuntime() {
-  if (booted) return;
+export async function bootRuntime() {
+  if (booted || explicitlyDisabled) return;
   const ctx = getHostContext();
   if (!ctx) return;
 
+  const myEpoch = ++lifecycleEpoch;
   booted = true;
   const cleanup = new CleanupRegistry();
   activeCleanup = cleanup;
 
   ensureSettings(ctx);
 
-  bridgeInstance = new DualEndCompatBridge(getHostContext);
-  netOptInstance = new NetworkSaveOptimizer(getSettings);
-  virtualizerInstance = new ChatDomVirtualizer(getSettings, bridgeInstance);
-  streamGpuInstance = new StreamAndGpuStabilizer(getSettings);
-  wbInspectorInstance = new FastWorldbookInspector(getHostContext, getSettings);
-  quickBarInstance = new MobileQuickBar(getSettings, {
-    virtualizer: virtualizerInstance,
-    wbInspector: wbInspectorInstance,
+  const bridge = new DualEndCompatBridge(getHostContext);
+  const netOpt = new NetworkSaveOptimizer(getSettings);
+  const virtualizer = new ChatDomVirtualizer(getSettings, bridge);
+  const streamGpu = new StreamAndGpuStabilizer(getSettings);
+  const wbInspector = new FastWorldbookInspector(getHostContext);
+  const quickBar = new MobileQuickBar(getSettings, {
+    virtualizer,
+    wbInspector,
   });
 
-  netOptInstance.install(cleanup);
-  streamGpuInstance.install(ctx, cleanup);
-  virtualizerInstance.install(ctx, cleanup);
-  wbInspectorInstance.install(ctx, cleanup);
-  quickBarInstance.install(cleanup);
+  bridgeInstance = bridge;
+  netOptInstance = netOpt;
+  virtualizerInstance = virtualizer;
+  streamGpuInstance = streamGpu;
+  wbInspectorInstance = wbInspector;
+  quickBarInstance = quickBar;
+
+  netOpt.install(cleanup);
+  streamGpu.install(ctx, cleanup);
+  virtualizer.install(ctx, cleanup);
+  wbInspector.install(ctx, cleanup);
+  quickBar.install(cleanup);
 
   if (typeof globalThis !== 'undefined') {
     globalThis.STDualEndBridge = {
@@ -333,62 +444,117 @@ async function bootRuntime() {
       kvSet: (ns, k, v) => bridgeInstance?.kvSet(ns, k, v),
       kvRemove: (ns, k) => bridgeInstance?.kvRemove(ns, k),
       getDiagnostics: () => bridgeInstance?.getDiagnostics(),
+      probeBaiBaoKu: () => bridgeInstance?.probeEnvironment({ manualNetworkProbe: true }),
       openFastWorldbook: (name) => wbInspectorInstance?.openModal(name),
-      hibernateOldIframes: () => virtualizerInstance?.hibernateNow(),
-      wakeAllIframes: () => virtualizerInstance?.wakeAllIframes(),
     };
     cleanup.add('remove-global-bridge', () => {
       delete globalThis.STDualEndBridge;
     });
   }
 
-  await bridgeInstance.probeEnvironment();
-  mountSettingsUi(cleanup);
-
-  const ev = ctx.event_types || {};
-  if (ev.APP_READY) {
-    cleanup.listenEvent(ctx.eventSource, ev.APP_READY, async () => {
-      await bridgeInstance?.probeEnvironment();
-      if (!document.getElementById('st-deo-settings-root')) {
-        mountSettingsUi(cleanup);
-      }
-    });
+  await bridge.probeEnvironment({ manualNetworkProbe: false });
+  // If `disableExtension()` ran while awaiting `probeEnvironment`, abort UI mount cleanly!
+  if (myEpoch !== lifecycleEpoch || !booted || explicitlyDisabled || activeCleanup !== cleanup) {
+    return;
   }
+  mountSettingsUi(cleanup);
 }
 
 /**
- * Synchronous manifest `activate` lifecycle hook (kept synchronous per extension contract).
+ * Manifest `activate` hook: strictly synchronous (`extension-contract.md:37`).
  */
 export function activateExtension() {
-  if (typeof document === 'undefined') return;
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => {
+  explicitlyDisabled = false;
+  if (booted) return;
+
+  const ctx = getHostContext();
+  const appReadyEvent = ctx?.event_types?.APP_READY;
+  if (ctx?.eventSource && typeof ctx.eventSource.on === 'function' && appReadyEvent && !detachAppReadyFn) {
+    const es = ctx.eventSource;
+    const onReady = () => {
+      if (detachAppReadyFn) {
+        detachAppReadyFn();
+      }
+      if (explicitlyDisabled || booted) return;
       bootRuntime();
-    }, { once: true });
-  } else {
-    queueMicrotask(() => {
-      bootRuntime();
-    });
+    };
+    // Assign detachAppReadyFn BEFORE `es.on(...)` because SillyTavern's `APP_READY` uses `autoFireAfterEmit`
+    // (`events.js:113`), which invokes `onReady` synchronously if `APP_READY` has already fired; and use
+    // `.on()` rather than `.once()` because `lib/eventemitter.js:190` wraps `.once()` in an anonymous function
+    // that `.removeListener(event, onReady)` cannot match!
+    detachAppReadyFn = () => {
+      detachAppReadyFn = null;
+      try {
+        if (typeof es.removeListener === 'function') {
+          es.removeListener(appReadyEvent, onReady);
+        } else if (typeof es.off === 'function') {
+          es.off(appReadyEvent, onReady);
+        }
+      } catch {
+        // Ignore teardown mismatch
+      }
+    };
+    es.on(appReadyEvent, onReady);
+  }
+
+  if (typeof document !== 'undefined' && document.readyState === 'complete' && !pendingBootTimer) {
+    pendingBootTimer = setTimeout(() => {
+      pendingBootTimer = 0;
+      if (!explicitlyDisabled && !booted && document.getElementById('extensions_settings')) {
+        bootRuntime();
+      }
+    }, 0);
   }
 }
 
 export function enableExtension() {
+  explicitlyDisabled = false;
   bootRuntime();
 }
 
+/**
+ * Manifest `disable` hook: invalidates pending async boot epoch, cancels pending `APP_READY`/timer,
+ * and tears down active runtime hooks/UI while keeping saved user settings intact.
+ */
 export function disableExtension() {
+  explicitlyDisabled = true;
+  lifecycleEpoch += 1;
+  if (pendingBootTimer) {
+    clearTimeout(pendingBootTimer);
+    pendingBootTimer = 0;
+  }
+  if (detachAppReadyFn) {
+    detachAppReadyFn();
+  }
   if (activeCleanup) {
     activeCleanup.runAll();
     activeCleanup = null;
   }
+  bridgeInstance = null;
+  netOptInstance = null;
+  virtualizerInstance = null;
+  streamGpuInstance = null;
+  wbInspectorInstance = null;
+  quickBarInstance = null;
   booted = false;
 }
 
-export function cleanExtension() {
+/**
+ * Manifest `clean` hook: full uninstall cleanup (unwinds runtime + removes settings namespace + deletes IndexedDB).
+ */
+export async function cleanExtension() {
   disableExtension();
+  const ctx = getHostContext();
+  if (ctx?.extensionSettings && EXTENSION_NAMESPACE in ctx.extensionSettings) {
+    delete ctx.extensionSettings[EXTENSION_NAMESPACE];
+    if (typeof ctx.saveSettingsDebounced === 'function') {
+      ctx.saveSettingsDebounced();
+    }
+  }
+  await destroyLocalIdb();
 }
 
-// Auto-boot when imported by SillyTavern revisions that load `js` directly without calling `hooks.activate`
+// Fallback bootstrap for ST builds that dynamically import `manifest.js` without invoking `hooks.activate`
 if (typeof window !== 'undefined' && globalThis.SillyTavern) {
   activateExtension();
 }

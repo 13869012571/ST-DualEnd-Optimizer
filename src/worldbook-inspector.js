@@ -1,13 +1,12 @@
 /**
- * O(N) Virtualized Multi-World Lorebook Fast Inspector & O(K^2) Native Bomb Guard
- * Fixes the core freeze verified in `public/scripts/world-info.js:2226-2275`:
- * 1. SillyTavern's `updateWorldEntryKeyOptionsCache` runs `Array.prototype.find()` inside `.forEach()` — O(K^2)
- *    across all entry keywords — plus builds tens of thousands of `<option>` Select2 DOM nodes when opening
- *    multi-world books (1,500 ~ 10,000+ entries).
- * 2. Guard 1 caps `WI_PerPage` in `accountStorage` away from dangerous 500/1000 page sizes.
- * 3. Guard 2 provides an instant O(N) in-memory Virtualized Worldbook Inspector modal reading directly via
- *    `getContext().loadWorldInfo(name)` & saving `disable` toggles via `saveWorldInfo(name, data, true)`,
- *    with automatic world/module prefix chip grouping (`W01`, `W02`, `[系统]`, `人物`, `剧情`, etc.).
+ * O(N) Virtualized Multi-World Lorebook Fast Inspector (v2 Hardened)
+ * - Does NOT silently overwrite user `WI_PerPage` on boot; instead provides read-only risk detection + explicit
+ *   one-click user reset to `25`.
+ * - Before toggling `entry.disable`, checks if native `#world_popup` is currently open with an active focused
+ *   editable input (preventing accidental clobbering of unsaved user typing), re-fetches fresh `loadWorldInfo(name)`
+ *   right before mutating, saves via `saveWorldInfo(name, freshData, true)`, and immediately calls
+ *   `reloadWorldInfoEditor(name, false)` (`world-info.js:1040` / `st-context.js:280`) so native editor closures
+ *   never silently roll back the toggle!
  */
 
 const PAGE_SIZE = 40;
@@ -20,13 +19,10 @@ const PAGE_SIZE = 40;
 export function extractEntryGroupPrefix(comment) {
   const text = String(comment || '').trim();
   if (!text) return '未命名';
-  // Match `[系统]`, `【规则】`
   const bracket = text.match(/^(?:\[([^\]]{1,12})\]|【([^】]{1,12})】)/);
   if (bracket) return bracket[1] || bracket[2];
-  // Match `W01_心跳引擎` or `W01-` or `W01:`
   const world = text.match(/^(W\d{1,3}(?:_[^_/\-\s:：]{1,10})?)/i);
   if (world) return world[1];
-  // Match `prefix/rest` or `prefix_rest` or `prefix-rest`
   const sep = text.match(/^([^/_:\-：]{2,10})[/_:\-：]/);
   if (sep) return sep[1];
   return '常规';
@@ -35,7 +31,6 @@ export function extractEntryGroupPrefix(comment) {
 /**
  * Normalize raw world info `entries` dictionary into flat indexed array in O(N).
  * @param {Record<string, any>} entriesObj
- * @returns {Array<{ uid: string, comment: string, keysText: string, content: string, constant: boolean, disable: boolean, depth: number | string, order: number, group: string, raw: any }>}
  */
 export function indexWorldEntriesFast(entriesObj) {
   if (!entriesObj || typeof entriesObj !== 'object') return [];
@@ -48,6 +43,7 @@ export function indexWorldEntriesFast(entriesObj) {
     const keysText = [...primaryKeys, ...secondaryKeys].filter(Boolean).join(', ');
     const content = String(entry.content ?? '');
     out.push({
+      dictKey: uidKey,
       uid: String(entry.uid ?? uidKey),
       comment,
       keysText,
@@ -57,7 +53,6 @@ export function indexWorldEntriesFast(entriesObj) {
       depth: entry.depth ?? '-',
       order: Number(entry.order ?? entry.insertion_order ?? 100),
       group: extractEntryGroupPrefix(comment),
-      raw: entry,
     });
   }
   out.sort((a, b) => a.order - b.order || Number(a.uid) - Number(b.uid));
@@ -67,29 +62,26 @@ export function indexWorldEntriesFast(entriesObj) {
 export class FastWorldbookInspector {
   /**
    * @param {() => any} getContextFn
-   * @param {() => any} getSettingsFn
    */
-  constructor(getContextFn, getSettingsFn) {
+  constructor(getContextFn) {
     this._getContext = getContextFn;
-    this._getSettings = getSettingsFn;
     this._modalEl = null;
     this._currentBookName = '';
-    this._currentBookData = null;
     this._indexedEntries = [];
     this._activeGroup = 'ALL';
     this._statusFilter = 'ALL';
     this._searchQuery = '';
     this._page = 1;
+    this._loadSeq = 0;
+    this._searchTimer = 0;
   }
 
   /**
-   * Install native WI_PerPage safety cap and `/wb-fast` slash command.
+   * Install `/wb-fast` slash command and pair teardown.
    * @param {any} ctx
    * @param {import('./cleanup.js').CleanupRegistry} cleanup
    */
   install(ctx, cleanup) {
-    this.enforceSafeNativePagination(ctx);
-
     if (ctx.SlashCommandParser && ctx.SlashCommand && typeof ctx.SlashCommandParser.addCommandObject === 'function') {
       try {
         const cmdName = 'wb-fast';
@@ -119,60 +111,73 @@ export class FastWorldbookInspector {
   }
 
   /**
-   * Prevent SillyTavern's native World Info editor from rendering 500/1000 Select2 rows at once.
-   * @param {any} ctx
+   * Inspect current `WI_PerPage` without silently modifying user preferences.
+   * @param {any} [ctx]
+   * @returns {number} Current WI_PerPage value (0 if unset)
    */
-  enforceSafeNativePagination(ctx) {
-    const cfg = this._getSettings?.() || {};
-    if (!cfg.enabled || !cfg.enableWorldInfoGuard) return;
+  getNativePerPage(ctx) {
     try {
-      const storage = ctx?.accountStorage || (typeof localStorage !== 'undefined' ? localStorage : null);
-      if (!storage || typeof storage.getItem !== 'function') return;
-      const cur = Number(storage.getItem('WI_PerPage'));
-      if (cur > 50) {
-        storage.setItem('WI_PerPage', '25');
-        console.info(`[ST-DualEnd-Optimizer] Capped dangerous WI_PerPage=${cur} -> 25 to prevent Select2 DOM freeze.`);
-      }
+      const c = ctx || this._getContext?.() || {};
+      const storage = c?.accountStorage || (typeof localStorage !== 'undefined' ? localStorage : null);
+      if (!storage || typeof storage.getItem !== 'function') return 0;
+      return Number(storage.getItem('WI_PerPage')) || 0;
     } catch {
-      // Ignore storage errors
+      return 0;
     }
   }
 
   /**
-   * Discover candidate worldbook names prioritizing active character's bound books.
-   * @returns {string[]}
+   * Explicit user-triggered action to reset dangerous native `WI_PerPage` (e.g. 500/1000) to 25.
+   * @returns {boolean}
    */
+  resetNativePerPageToSafe() {
+    try {
+      const ctx = this._getContext?.() || {};
+      const storage = ctx?.accountStorage || (typeof localStorage !== 'undefined' ? localStorage : null);
+      if (!storage || typeof storage.setItem !== 'function') return false;
+      storage.setItem('WI_PerPage', '25');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   getCandidateBooks() {
     const ctx = this._getContext?.() || {};
     const names = new Set();
 
-    // 1. Active character primary lorebook
     const chId = ctx.characterId;
     const ch = chId !== undefined && chId !== null ? ctx.characters?.[chId] : null;
     const primary = ch?.data?.extensions?.world || ch?.world;
     if (primary && typeof primary === 'string') names.add(primary);
 
-    // 2. Character extraBooks or chat lorebook
     const chatLore = ctx.chatMetadata?.world_info;
     if (chatLore && typeof chatLore === 'string') names.add(chatLore);
 
-    // 3. All known worldbooks from host
     const all = typeof ctx.getWorldInfoNames === 'function' ? ctx.getWorldInfoNames() : [];
     for (const n of all) {
       if (n && typeof n === 'string') names.add(n);
     }
 
-    // Fallback: inspect `#world_editor_select option` if getWorldInfoNames wasn't populated yet
-    document.querySelectorAll('#world_editor_select option').forEach((opt) => {
-      const t = opt.textContent?.trim();
-      if (t && opt.value !== '') names.add(t);
-    });
+    if (typeof document !== 'undefined') {
+      document.querySelectorAll('#world_editor_select option').forEach((opt) => {
+        const t = opt.textContent?.trim();
+        if (t && opt.value !== '') names.add(t);
+      });
+    }
 
     return Array.from(names);
   }
 
   async openModal(preferredBook = '') {
+    if (typeof document === 'undefined' || !document.body) return;
     this.closeModal();
+    const ctx = this._getContext?.() || {};
+    if (typeof ctx.loadWorldInfo !== 'function') {
+      globalThis.toastr?.warning?.('当前酒馆版本未暴露 loadWorldInfo 接口', '星枢世界书速查');
+      return;
+    }
+
     const books = this.getCandidateBooks();
     const initialBook = preferredBook || books[0] || '';
 
@@ -239,11 +244,12 @@ export class FastWorldbookInspector {
       this._renderEntries();
     });
 
-    let searchTimer = 0;
     overlay.querySelector('#st-deo-wb-search')?.addEventListener('input', (e) => {
-      clearTimeout(searchTimer);
+      if (this._searchTimer) clearTimeout(this._searchTimer);
       const val = /** @type {HTMLInputElement} */ (e.target).value;
-      searchTimer = window.setTimeout(() => {
+      this._searchTimer = setTimeout(() => {
+        this._searchTimer = 0;
+        if (!this._modalEl) return;
         this._searchQuery = val.trim().toLowerCase();
         this._page = 1;
         this._renderEntries();
@@ -270,15 +276,16 @@ export class FastWorldbookInspector {
 
   async loadBook(bookName) {
     if (!this._modalEl || !bookName) return;
+    const seq = ++this._loadSeq;
     const ctx = this._getContext?.() || {};
     const listEl = this._modalEl.querySelector('#st-deo-wb-list');
     if (listEl) listEl.textContent = '正在读取内存世界书...';
 
     const t0 = performance.now();
     try {
-      const data = typeof ctx.loadWorldInfo === 'function' ? await ctx.loadWorldInfo(bookName) : null;
+      const data = await ctx.loadWorldInfo(bookName);
+      if (seq !== this._loadSeq || !this._modalEl) return;
       this._currentBookName = bookName;
-      this._currentBookData = data;
       this._indexedEntries = indexWorldEntriesFast(data?.entries || {});
       this._activeGroup = 'ALL';
       this._page = 1;
@@ -290,6 +297,7 @@ export class FastWorldbookInspector {
       this._renderGroupChips();
       this._renderEntries();
     } catch (err) {
+      if (seq !== this._loadSeq || !this._modalEl) return;
       if (listEl) listEl.textContent = `读取世界书失败：${err?.message || err}`;
     }
   }
@@ -381,7 +389,10 @@ export class FastWorldbookInspector {
       return;
     }
 
+    const ctx = this._getContext?.() || {};
+    const canSave = typeof ctx.saveWorldInfo === 'function';
     const frag = document.createDocumentFragment();
+
     for (const item of slice) {
       const card = document.createElement('div');
       card.className = 'st-deo-wb-row' + (item.disable ? ' is-disabled' : '');
@@ -405,10 +416,13 @@ export class FastWorldbookInspector {
       toggleBtn.type = 'button';
       toggleBtn.className = 'st-deo-btn st-deo-btn-xs ' + (item.disable ? 'is-off' : 'is-on');
       toggleBtn.textContent = item.disable ? '已禁用' : '启用中';
-      toggleBtn.addEventListener('click', async (ev) => {
-        ev.stopPropagation();
-        await this._toggleEntryDisable(item, toggleBtn, card);
-      });
+      toggleBtn.disabled = !canSave;
+      if (canSave) {
+        toggleBtn.addEventListener('click', async (ev) => {
+          ev.stopPropagation();
+          await this._toggleEntryDisable(item, toggleBtn, card);
+        });
+      }
 
       head.append(lamp, title, meta, toggleBtn);
 
@@ -433,31 +447,77 @@ export class FastWorldbookInspector {
     listEl.scrollTop = 0;
   }
 
+  _hasNativeWorldEditorActiveFocus() {
+    if (typeof document === 'undefined') return false;
+    const popup = document.getElementById('world_popup');
+    if (!popup || popup.offsetParent === null) return false;
+    const active = document.activeElement;
+    return Boolean(
+      active &&
+      popup.contains(active) &&
+      active.matches?.('input, textarea, [contenteditable="true"]')
+    );
+  }
+
   async _toggleEntryDisable(item, btnEl, cardEl) {
     const ctx = this._getContext?.() || {};
-    if (!this._currentBookData || typeof ctx.saveWorldInfo !== 'function') return;
+    const targetBook = this._currentBookName;
+    const openSeq = this._loadSeq;
+    if (!targetBook || typeof ctx.loadWorldInfo !== 'function' || typeof ctx.saveWorldInfo !== 'function') {
+      return;
+    }
+
+    if (this._hasNativeWorldEditorActiveFocus()) {
+      globalThis.toastr?.warning?.('检测到原生世界书面板有未失焦的编辑框，请先点击空白处保存后再在此切换开关', '防覆盖保护');
+      return;
+    }
+
     const nextDisable = !item.disable;
-    item.disable = nextDisable;
-    item.raw.disable = nextDisable;
     btnEl.textContent = '保存中...';
     btnEl.disabled = true;
     try {
-      await ctx.saveWorldInfo(this._currentBookName, this._currentBookData, true);
-      btnEl.textContent = nextDisable ? '已禁用' : '启用中';
-      btnEl.className = 'st-deo-btn st-deo-btn-xs ' + (nextDisable ? 'is-off' : 'is-on');
-      cardEl.classList.toggle('is-disabled', nextDisable);
+      // Re-fetch latest clone using locked `targetBook` so mid-await dropdown switches never cross-write books
+      const freshData = await ctx.loadWorldInfo(targetBook);
+      const targetEntry = freshData?.entries?.[item.dictKey];
+      if (!targetEntry || typeof targetEntry !== 'object') {
+        throw new Error(`未找到条目 key=${item.dictKey}`);
+      }
+      targetEntry.disable = nextDisable;
+      await ctx.saveWorldInfo(targetBook, freshData, true);
+
+      // Sync native World Info editor closure for `targetBook` (`st-context.js:280`)
+      if (typeof ctx.reloadWorldInfoEditor === 'function') {
+        try {
+          await ctx.reloadWorldInfoEditor(targetBook, false);
+        } catch {
+          // Non-fatal if native editor is closed
+        }
+      }
+
+      item.disable = nextDisable;
+      if (openSeq === this._loadSeq && this._modalEl && btnEl.isConnected) {
+        btnEl.textContent = nextDisable ? '已禁用' : '启用中';
+        btnEl.className = 'st-deo-btn st-deo-btn-xs ' + (nextDisable ? 'is-off' : 'is-on');
+        cardEl.classList.toggle('is-disabled', nextDisable);
+      }
     } catch (err) {
-      // Revert on failure
-      item.disable = !nextDisable;
-      item.raw.disable = !nextDisable;
-      btnEl.textContent = item.disable ? '已禁用' : '启用中';
-      console.error('[ST-DualEnd-Optimizer] Failed to save world info toggle:', err);
+      if (openSeq === this._loadSeq && this._modalEl && btnEl.isConnected) {
+        btnEl.textContent = item.disable ? '已禁用' : '启用中';
+      }
+      console.error('[ST-DualEnd-Optimizer] Failed to toggle world info entry:', err);
     } finally {
-      btnEl.disabled = false;
+      if (btnEl.isConnected) {
+        btnEl.disabled = false;
+      }
     }
   }
 
   closeModal() {
+    this._loadSeq += 1;
+    if (this._searchTimer) {
+      clearTimeout(this._searchTimer);
+      this._searchTimer = 0;
+    }
     if (this._modalEl) {
       this._modalEl.remove();
       this._modalEl = null;

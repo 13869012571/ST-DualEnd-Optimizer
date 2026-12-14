@@ -13,6 +13,27 @@
       "fallback": null
     },
     {
+      "id": "worldinfo-load",
+      "owner": "sillytavern",
+      "symbol": "SillyTavern.getContext.loadWorldInfo",
+      "required": false,
+      "fallback": "Worldbook Fast Inspector shows a friendly unsupported notice if loadWorldInfo is absent."
+    },
+    {
+      "id": "worldinfo-save",
+      "owner": "sillytavern",
+      "symbol": "SillyTavern.getContext.saveWorldInfo",
+      "required": false,
+      "fallback": "Worldbook Fast Inspector disables entry toggle buttons and operates in read-only browse mode."
+    },
+    {
+      "id": "worldinfo-reload-editor",
+      "owner": "sillytavern",
+      "symbol": "SillyTavern.getContext.reloadWorldInfoEditor",
+      "required": false,
+      "fallback": "Saves worldbook changes directly without refreshing an open native World Info popup."
+    },
+    {
       "id": "message-formatter-119",
       "owner": "sillytavern",
       "symbol": "SillyTavern.getContext.messageFormatter",
@@ -24,7 +45,7 @@
       "owner": "tavern-helper",
       "symbol": "window.TavernHelper",
       "required": false,
-      "fallback": "Iframe hibernation pool idles gracefully when cards do not mount embedded iframes."
+      "fallback": "Skips TavernHelper render-depth telemetry when JS-Slash-Runner is not installed."
     }
   ]
 }
