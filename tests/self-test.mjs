@@ -18,7 +18,14 @@ import {
   pickExportableSettings,
 } from '../index.js';
 import { CleanupRegistry } from '../src/cleanup.js';
-import { DualEndCompatBridge, estimateJsonBytes, formatBytes, verifyBaiBaoKuResponse } from '../src/compat-bridge.js';
+import {
+  allowLocalIdbOpen,
+  DualEndCompatBridge,
+  estimateJsonBytes,
+  formatBytes,
+  idbGetRaw,
+  verifyBaiBaoKuResponse,
+} from '../src/compat-bridge.js';
 import {
   awaitSettingsPersisted,
   FastLoadGovernor,
@@ -34,6 +41,12 @@ import {
   gzipStringNative,
 } from '../src/network-optimizer.js';
 import { CardClickPrefetcher } from '../src/card-prefetcher.js';
+import {
+  buildCompressedCharacterPrefix,
+  CharacterIdbCache,
+  gunzipToArrayBufferSafe,
+  probeCharacterHeadValidator,
+} from '../src/character-idb-cache.js';
 import { ChatDomVirtualizer } from '../src/dom-virtualizer.js';
 import { StreamAndGpuStabilizer, bindSingletonMessageFormatterHook } from '../src/stream-gpu-stabilizer.js';
 import { extractEntryGroupPrefix, indexWorldEntriesFast } from '../src/worldbook-inspector.js';
@@ -198,11 +211,20 @@ async function runTests() {
   assert.deepEqual(okBbk, { online: true, version: '0.7.5' });
 
   const mockDiagBridge = new DualEndCompatBridge(() => ({
+    chatCompletionSettings: { temp: 1, prompts: 'p'.repeat(4096) },
     powerUserSettings: { chat_truncation: 10, streaming_fps: 15 },
     characters: [{ name: 'Active' }, { name: 'Bg1', shallow: true }, { name: 'Bg2', shallow: true }],
     extensionSettings: { tavern_helper: { render: { depth: 4 } } },
   }));
-  const wInfo = mockDiagBridge.measureSettingsWeight();
+  // Lazy boot mode (`includeHeavyJson: false`) must NOT serialize heavy settings!
+  const lightWInfo = mockDiagBridge.measureSettingsWeight({ includeHeavyJson: false });
+  assert.equal(lightWInfo.heavyMeasured, false, 'Closed-drawer boot diagnostic must skip heavy JSON.stringify');
+  assert.equal(lightWInfo.oaiBytes, 0);
+  assert.equal(lightWInfo.lazyLoadActive, true);
+
+  const wInfo = mockDiagBridge.measureSettingsWeight({ includeHeavyJson: true });
+  assert.equal(wInfo.heavyMeasured, true);
+  assert.ok(wInfo.oaiBytes > 4096);
   assert.equal(wInfo.lazyLoadActive, true);
   assert.equal(wInfo.shallowCharacterCount, 2);
   assert.equal(wInfo.chatTruncation, 10);
@@ -602,7 +624,7 @@ async function runTests() {
   assert.equal(totalOffsetReads, 96, 'All 96 cold floors measured in Phase 1');
   assert.equal(layoutThrashCount, 0, 'ZERO forced synchronous reflows (0 offsetHeight reads after first style/class write)');
 
-  // 12. v1.4.0 CardClickPrefetcher Zero-Contention Critical-Path `/api/chats/get` Suite
+  // 12. v1.5.0 Zero-Copy Waterfall, Two-Lane Worldbook Overlap & Re-Click Idempotency Suite
   const specA = buildReadCacheSpec(
     '/api/chats/get',
     JSON.stringify({ ch_name: '<b>RawName</b>', file_name: 'chat1.jsonl', avatar_url: 'hero.png' })
@@ -618,6 +640,7 @@ async function runTests() {
   const wiGate = new Promise((r) => {
     releaseWiFlight = r;
   });
+  let coldCharGate = null;
 
   const prefetchMockHost = {
     fetch: async (input) => {
@@ -628,6 +651,9 @@ async function runTests() {
       }
       if (u === '/api/characters/get') {
         readHitsOnServer.char += 1;
+        if (coldCharGate) {
+          await coldCharGate;
+        }
         return new Response(JSON.stringify({ name: '斗破苍穹', avatar: 'dp.png', chat: 'dp-chat-1', shallow: false }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
@@ -653,7 +679,7 @@ async function runTests() {
   };
 
   const readOpt = new NetworkSaveOptimizer(
-    () => ({ enabled: true, enableCardPrefetch: true, enableNetworkGzip: false, enableSettingsDedupe: false }),
+    () => ({ enabled: true, enableCardPrefetch: true, enableCharacterIdbCache: false, enableNetworkGzip: false, enableSettingsDedupe: false }),
     () => prefetchMockHost
   );
   const readCleanup = new CleanupRegistry();
@@ -674,10 +700,20 @@ async function runTests() {
       chat: '',
       shallow: true,
       date_last_chat: 0,
+      data: { extensions: { world: '不存在的世界书' } },
+    },
+    {
+      name: '热内存卡',
+      avatar: 'warm.png',
+      chat: 'warm-chat-1',
+      shallow: false,
+      date_last_chat: 200,
       data: { extensions: { world: '斗破苍穹' } },
     },
   ];
 
+  let activeCharId = undefined;
+  let activeChatArr = [];
   const domHandlers = new Map();
   const mockPrefetchDoc = {
     visibilityState: 'visible',
@@ -693,8 +729,12 @@ async function runTests() {
   const prefetcher = new CardClickPrefetcher(
     () => ({ enabled: true, enableCardPrefetch: true }),
     () => ({
+      characterId: activeCharId,
+      groupId: null,
+      chat: activeChatArr,
       characters: mockCharacters,
       streamingProcessor: null,
+      getWorldInfoNames: () => ['斗破苍穹'],
       getRequestHeaders: () => ({ 'Content-Type': 'application/json', 'X-CSRF-Token': 't1' }),
     }),
     readOpt
@@ -702,7 +742,7 @@ async function runTests() {
   prefetcher.install({ eventSource: null, eventTypes: {} }, readCleanup, /** @type {any} */ (mockPrefetchDoc));
 
   // Verify ZERO `pointerover` hover listener and ZERO boot idle pre-warm timer!
-  assert.equal(domHandlers.has('pointerover'), false, 'v1.4.0 must attach ZERO pointerover hover listeners');
+  assert.equal(domHandlers.has('pointerover'), false, 'Must attach ZERO pointerover hover listeners');
   assert.equal(domHandlers.has('pointerdown'), true);
 
   const makeCardTileTarget = (chid) => ({
@@ -724,14 +764,14 @@ async function runTests() {
   delete mockPrefetchDoc.body.dataset.generating;
   assert.equal(readHitsOnServer.char, 0, 'Touch scroll, right-click & active generation must trigger 0 prefetches');
 
-  // Empty-chat card (`fresh.png`) prefetches ONLY `characters/get` (0 `chats/get`, 0 `worldinfo/get`)
+  // Empty-chat cold card (`fresh.png`) with nonexistent worldbook prefetches ONLY `characters/get` (0 `chats/get`, 0 `worldinfo/get`)
   domHandlers.get('pointerdown')({ pointerType: 'mouse', button: 0, target: makeCardTileTarget(1) });
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(readHitsOnServer.char, 1);
   assert.equal(readHitsOnServer.chat, 0);
-  assert.equal(readHitsOnServer.wi, 0, 'v1.4.0 must NEVER prematurely fire worldinfo/get during character click');
+  assert.equal(readHitsOnServer.wi, 0);
 
-  // FormData POST to `/api/characters/edit` invalidates cached `fresh.png`
+  // FormData POST to `/api/characters/edit` invalidates cached `fresh.png` and cancels unread stream cleanly
   const fakeFormData = typeof FormData !== 'undefined' ? new FormData() : { nonStringFormData: true };
   await prefetchMockHost.fetch('/api/characters/edit', { method: 'POST', body: /** @type {any} */ (fakeFormData) });
   await prefetchMockHost.fetch('/api/characters/get', {
@@ -740,15 +780,30 @@ async function runTests() {
   });
   assert.equal(readHitsOnServer.char, 2);
 
-  // Real `POST /api/characters/get` on `dp.png` launches ONLY critical-path `chats/get` in parallel (ZERO `worldinfo/get`!)
+  // Cold card (`dp.png`): at t=0 during `characters/get`, launches `chats/get` in parallel (0 `worldinfo/get` bandwidth contention),
+  // AND the instant `characters/get` delivers, cold-lane overlap launches `worldinfo/get` before `printMessages()`!
+  let releaseColdChar = null;
+  coldCharGate = new Promise((r) => {
+    releaseColdChar = r;
+  });
+
+  // Simulate `selectCharacterById(0)`: sets `activeCharId = 0` and clears `activeChatArr = []` BEFORE `getChat()`!
+  activeCharId = 0;
+  activeChatArr = [];
   const charResPromise = prefetchMockHost.fetch('/api/characters/get', {
     method: 'POST',
     body: JSON.stringify({ avatar_url: 'dp.png' }),
   });
-  await new Promise((r) => setTimeout(r, 20));
-  assert.equal(readHitsOnServer.chat, 1, 'Critical-path chats/get launched in parallel');
-  assert.equal(readHitsOnServer.wi, 0, 'Zero worldinfo/get bandwidth contention during characters/get');
-  assert.equal((await (await charResPromise).json()).avatar, 'dp.png');
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(readHitsOnServer.chat, 1, 'Mobile/programmatic selectCharacterById must STILL launch chats/get in parallel after setCharacterId');
+  assert.equal(readHitsOnServer.wi, 0, 'Cold lane must NOT fire worldinfo/get while characters/get is still downloading');
+
+  releaseColdChar();
+  coldCharGate = null;
+  const charDeliveredRes = await charResPromise;
+  assert.equal((await charDeliveredRes.json()).avatar, 'dp.png');
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(readHitsOnServer.wi, 1, 'Cold-lane overlap launched worldinfo/get the instant characters/get finished!');
 
   // `getChat()` consumes prefetched `chats/get` once; consume-once guarantees subsequent read hits server fresh
   const chatHitRes = await prefetchMockHost.fetch('/api/chats/get', {
@@ -764,7 +819,7 @@ async function runTests() {
   });
   assert.equal(readHitsOnServer.chat, 2, 'Consume-once read cache never serves stale chat');
 
-  // Concurrent `/api/worldinfo/get` callers in `NetworkSaveOptimizer` STILL share Single-Flight cleanly
+  // Concurrent `/api/worldinfo/get` callers join the already in-flight `worldinfo/get` Single-Flight cleanly!
   const wiCaller1 = prefetchMockHost.fetch('/api/worldinfo/get', {
     method: 'POST',
     body: JSON.stringify({ name: '斗破苍穹' }),
@@ -777,11 +832,630 @@ async function runTests() {
   const [wiRes1, wiRes2] = await Promise.all([wiCaller1, wiCaller2]);
   assert.equal((await wiRes1.json()).entries['0'].content, 'ok');
   assert.equal((await wiRes2.json()).entries['0'].content, 'ok');
-  assert.equal(readHitsOnServer.wi, 1, 'Concurrent worldinfo/get callers shared Single-Flight');
+  assert.equal(readHitsOnServer.wi, 1, 'Prefetch + 2 concurrent worldinfo/get callers all shared 1 network request');
+  assert.equal(readOpt.isWorldLoadedInSession('斗破苍穹'), true, '[P1-2] Session worldbook tracker recorded 200 OK load');
+
+  // `[P1-2]` Warm card (`warm.png`, chid=2) will NOT re-prefetch `'斗破苍穹'` because `isWorldLoadedInSession` is true!
+  domHandlers.get('pointerdown')({ pointerType: 'mouse', button: 0, target: makeCardTileTarget(2) });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(readHitsOnServer.chat, 3, 'Warm card prefetched chats/get');
+  assert.equal(readHitsOnServer.wi, 1, '[P1-2] Session-loaded worldbook was NOT redundantly re-prefetched');
+
+  // `[P1-2]` Re-clicking the ALREADY selected character (`activeCharId = 2`) only opens edit panel -> 0 `chats/get`!
+  activeCharId = 2;
+  activeChatArr = [{ mes: 'loaded' }];
+  const prevChatHits = readHitsOnServer.chat;
+  domHandlers.get('pointerdown')({ pointerType: 'mouse', button: 0, target: makeCardTileTarget(2) });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(readHitsOnServer.chat, prevChatHits, '[P1-2] Re-clicking already-open character triggered 0 chats/get');
+
+  // `[P2-2]` Regression: if `/api/worldinfo/edit` fires while `/api/worldinfo/get` is in-flight,
+  // the stale pre-edit response MUST NOT repopulate `_loadedWorldNames`!
+  await prefetchMockHost.fetch('/api/worldinfo/edit', {
+    method: 'POST',
+    body: JSON.stringify({ name: '斗破苍穹', data: { entries: {} } }),
+  });
+  assert.equal(readOpt.isWorldLoadedInSession('斗破苍穹'), false);
+
+  let releaseMidWi = null;
+  const midWiGate = new Promise((r) => {
+    releaseMidWi = r;
+  });
+  const midWiHost = {
+    fetch: async (u) => {
+      if (u === '/api/worldinfo/get') {
+        await midWiGate;
+        return new Response(JSON.stringify({ entries: {} }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    },
+  };
+  const midWiOpt = new NetworkSaveOptimizer(
+    () => ({ enabled: true, enableCardPrefetch: true, enableNetworkGzip: false, enableSettingsDedupe: false }),
+    () => midWiHost
+  );
+  const midWiCleanup = new CleanupRegistry();
+  midWiOpt.install(midWiCleanup);
+  const staleWiFlight = midWiHost.fetch('/api/worldinfo/get', {
+    method: 'POST',
+    body: JSON.stringify({ name: '星海织梦' }),
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  await midWiHost.fetch('/api/worldinfo/edit', {
+    method: 'POST',
+    body: JSON.stringify({ name: '星海织梦', data: { entries: {} } }),
+  });
+  releaseMidWi();
+  await (await staleWiFlight).json();
+  assert.equal(
+    midWiOpt.isWorldLoadedInSession('星海织梦'),
+    false,
+    '[P2-2] Pre-write in-flight worldinfo/get MUST NOT repopulate _loadedWorldNames after mid-flight edit!'
+  );
+  midWiCleanup.runAll();
 
   readCleanup.runAll();
 
-  console.log(`ALL_V1_4_TESTS_PASSED (12 suites | 0 layout-thrash across 100 floors | 5000 lorebook entries in ${elapsedMs.toFixed(2)}ms | gzip ${gz.rawBytes}B -> ${gz.gzipBytes}B)`);
+  // 13. v1.5.0 `CharacterIdbCache` End-to-End Suite (HEAD ETag validation, login-redirect rejection, multi-user `idbScopeId`
+  //     isolation, `top.chat=None` vs `persistedChat` dynamic tail assembly, TOCTOU guard & `cleanExtension` anti-resurrection)
+  const memIdbDatabases = new Map();
+  let idbPutDelayHook = null;
+  let idbOpenDelayGate = null;
+  let idbClosedOnTombstoneCount = 0;
+  globalThis.indexedDB = /** @type {any} */ ({
+    open(dbName) {
+      const req = { result: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+      (async () => {
+        await Promise.resolve();
+        if (idbOpenDelayGate) {
+          await idbOpenDelayGate;
+        }
+        if (!memIdbDatabases.has(dbName)) {
+          memIdbDatabases.set(dbName, new Map());
+          const dbInit = {
+            objectStoreNames: { contains: (s) => memIdbDatabases.get(dbName).has(s) },
+            createObjectStore: (s) => {
+              memIdbDatabases.get(dbName).set(s, new Map());
+            },
+          };
+          req.result = dbInit;
+          req.onupgradeneeded?.();
+        }
+        const stores = memIdbDatabases.get(dbName);
+        if (!stores.has('kv')) stores.set('kv', new Map());
+        const kvMap = stores.get('kv');
+        req.result = {
+          objectStoreNames: { contains: (s) => stores.has(s) },
+          close() {
+            idbClosedOnTombstoneCount += 1;
+          },
+          transaction(_storeName, _mode) {
+            const tx = {
+              oncomplete: null,
+              onerror: null,
+              objectStore() {
+                return {
+                  get(k) {
+                    const r = { result: kvMap.get(k), onsuccess: null, onerror: null };
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                  put(v, k) {
+                    kvMap.set(k, v);
+                    if (idbPutDelayHook) {
+                      Promise.resolve(idbPutDelayHook(k)).then(() => tx.oncomplete?.());
+                    } else {
+                      queueMicrotask(() => tx.oncomplete?.());
+                    }
+                  },
+                  delete(k) {
+                    kvMap.delete(k);
+                    queueMicrotask(() => tx.oncomplete?.());
+                  },
+                  openCursor() {
+                    const entries = [...kvMap.entries()];
+                    let idx = 0;
+                    const r = { result: null, onsuccess: null };
+                    const step = () => {
+                      if (idx < entries.length) {
+                        const [ck, cv] = entries[idx++];
+                        r.result = {
+                          key: ck,
+                          value: cv,
+                          delete: () => kvMap.delete(ck),
+                          continue: () => queueMicrotask(step),
+                        };
+                      } else {
+                        r.result = null;
+                        queueMicrotask(() => tx.oncomplete?.());
+                      }
+                      r.onsuccess?.();
+                    };
+                    queueMicrotask(step);
+                    return r;
+                  },
+                };
+              },
+            };
+            return tx;
+          },
+        };
+        req.onsuccess?.();
+      })();
+      return req;
+    },
+    deleteDatabase(dbName) {
+      const req = { onsuccess: null, onerror: null, onblocked: null };
+      queueMicrotask(() => {
+        memIdbDatabases.delete(dbName);
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  });
+
+  // Ensure fresh IDB tombstoning from earlier `cleanExtension()` test is cleared before standalone cache test!
+  allowLocalIdbOpen();
+
+  // 13a. Anti-redirect & MIME guards on `probeCharacterHeadValidator` (`[P1-4b]`)
+  const loginRedirectVal = await probeCharacterHeadValidator(async () => ({
+    status: 200,
+    redirected: true,
+    type: 'basic',
+    headers: new Headers({ 'Content-Type': 'image/png', ETag: 'W/"100-1"' }),
+  }), '星海织梦.png');
+  assert.equal(loginRedirectVal, null, '[P1-4b] Redirected HEAD response must be rejected');
+
+  const htmlLoginPageVal = await probeCharacterHeadValidator(async () => ({
+    status: 200,
+    redirected: false,
+    type: 'basic',
+    headers: new Headers({ 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"100-1"' }),
+  }), '星海织梦.png');
+  assert.equal(htmlLoginPageVal, null, '[P1-4b] Non-image HEAD response (HTML login page) must be rejected');
+
+  const validPngHeadVal = await probeCharacterHeadValidator(async (_url, opts) => {
+    assert.equal(opts.redirect, 'manual', '[P1-4b] HEAD must pass redirect: manual');
+    assert.equal(opts.cache, 'no-store');
+    return {
+      status: 200,
+      redirected: false,
+      type: 'basic',
+      headers: new Headers({ 'Content-Type': 'image/png', ETag: 'W/"1dfd10c-193c4f1a2b0"', 'Content-Length': '31445260' }),
+    };
+  }, '星海织梦.png');
+  assert.equal(validPngHeadVal, 'etag:W/"1dfd10c-193c4f1a2b0"|len:31445260');
+
+  // 13b. Full cycle: Cold Miss -> Idle Worker/Fallback Store -> Cross-Refresh 0-MB Hit (`top.chat=None` live tail sync)
+  //      -> Multi-User `idbScopeId` Isolation (`[P1-1]`) -> Server PNG Edit ETag Change Auto-Refresh -> `cleanExtension` Anti-Resurrection (`[P1-4c]`)
+  let serverEtag = 'W/"99999-1001"';
+  let serverCharPostHits = 0;
+  let serverHeadHits = 0;
+  let holdHeadGate = null;
+  let serverBookVer = 'v1_lore';
+  const makeCardJsonPayload = () => {
+    // Simulate local workshop PNG where `json_data` has NO `chat` key (`top.chat = None`), plus large `character_book`
+    const innerCard = {
+      spec: 'chara_card_v3',
+      data: {
+        name: '星海织梦',
+        character_book: { entries: { 1: { content: `${serverBookVer}:${'星'.repeat(20000)}` } } },
+        extensions: { world: '星海织梦', tavern_helper: [['scripts', []]] },
+      },
+    };
+    const rawImgData = JSON.stringify(innerCard);
+    return JSON.stringify({
+      ...innerCard,
+      name: '星海织梦',
+      avatar: '星海织梦.png',
+      json_data: rawImgData,
+      chat: '星海织梦 - 2026-12-14@15h00m00s',
+      date_added: 1700000000000,
+      chat_size: 1024,
+      date_last_chat: 1700000001000,
+    });
+  };
+
+  const idbMockHost = {
+    fetch: async (input, init) => {
+      const u = typeof input === 'string' ? input : input.url;
+      if (init?.method === 'HEAD' && u.startsWith('/characters/')) {
+        serverHeadHits += 1;
+        if (holdHeadGate) {
+          await holdHeadGate;
+        }
+        return new Response(null, {
+          status: 200,
+          headers: {
+            'Content-Type': 'image/png',
+            ETag: serverEtag,
+            'Content-Length': '31445260',
+          },
+        });
+      }
+      if (u === '/api/characters/get') {
+        serverCharPostHits += 1;
+        const parsedReq = JSON.parse(String(init?.body || '{}'));
+        const reqAvatar = parsedReq.avatar_url || '星海织梦.png';
+        return new Response(makeCardJsonPayload().replaceAll('星海织梦.png', reqAvatar), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        });
+      }
+      return new Response('{}', { status: 200 });
+    },
+  };
+
+  const userASettings = { ...DEFAULT_SETTINGS };
+  const userBSettings = { ...DEFAULT_SETTINGS };
+  let activeAccountSettings = userASettings;
+  let liveSessionShallow = {
+    name: '星海织梦',
+    avatar: '星海织梦.png',
+    shallow: true,
+    chat: '星海织梦 - 2026-12-14@16h30m00s_SESSION_LIVE',
+    date_added: 1700000000000,
+    chat_size: 88888,
+    date_last_chat: 1700099999999,
+    data: { extensions: { world: '星海织梦' } },
+  };
+
+  const secondColdCardShallow = {
+    name: '斗破苍穹',
+    avatar: '斗破苍穹.png',
+    shallow: true,
+    chat: '斗破苍穹 - 2026-12-14@16h35m00s',
+    date_added: 1700000000000,
+    chat_size: 4096,
+    date_last_chat: 1700099999000,
+    data: { extensions: { world: '斗破苍穹' } },
+  };
+
+  const idbCache = new CharacterIdbCache(
+    () => activeAccountSettings,
+    () => ({ characters: [liveSessionShallow, secondColdCardShallow], eventTypes: {}, eventSource: null }),
+    () => {},
+    { idleDelayMs: 20, fallbackDelayMs: 30, disableWorker: true }
+  );
+  const idbNetOpt = new NetworkSaveOptimizer(() => activeAccountSettings, () => idbMockHost, idbCache);
+  const idbCleanup = new CleanupRegistry();
+  idbNetOpt.install(idbCleanup);
+  idbCache.install({ eventTypes: {}, eventSource: null }, idbCleanup);
+
+  assert.equal('idbScopeId' in userASettings, false, '[P1-1] Zero boot-time idbScopeId allocation before first write');
+  assert.equal(idbCache.hasWarmHint('星海织梦.png'), false);
+
+  // First click (Cold Miss): hits server (`serverCharPostHits = 1`), schedules idle store
+  const coldRes = await idbMockHost.fetch('/api/characters/get', {
+    method: 'POST',
+    body: JSON.stringify({ avatar_url: '星海织梦.png' }),
+  });
+  const coldObj = await coldRes.json();
+  assert.equal(serverCharPostHits, 1);
+  assert.ok(coldObj.json_data.includes('v1_lore'));
+
+  const waitUntil = async (pred, maxMs = 1500) => {
+    const deadline = Date.now() + maxMs;
+    while (!pred() && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+
+  // Wait for 30ms idle compression + IDB write deterministically
+  await waitUntil(() => idbCache.hasWarmHint('星海织梦.png'));
+  assert.equal(typeof userASettings.idbScopeId, 'string', '[P1-1] idbScopeId lazily created on first write');
+  assert.equal('idbScopeId' in pickExportableSettings(userASettings), false, '[P1-1] Exported profile must strip idbScopeId');
+  assert.equal(idbCache.hasWarmHint('星海织梦.png'), true);
+  assert.equal(idbCache.stats.cachedCardCount, 1);
+
+  // Simulate F5 refresh with updated `chat_size` & new session timestamp for `top.chat=None` card -> 0-MB IDB Hit!
+  liveSessionShallow = {
+    ...liveSessionShallow,
+    chat: '星海织梦 - 2026-12-14@17h00m00s_AFTER_F5',
+    chat_size: 123456,
+    date_last_chat: 1700111111111,
+  };
+  const warmHitRes = await idbMockHost.fetch('/api/characters/get', {
+    method: 'POST',
+    body: JSON.stringify({ avatar_url: '星海织梦.png' }),
+  });
+  const warmHitObj = await warmHitRes.json();
+  assert.equal(serverCharPostHits, 1, 'Validated IDB cache hit served 22MB card with ZERO POST /api/characters/get!');
+  assert.equal(warmHitObj.chat, '星海织梦 - 2026-12-14@17h00m00s_AFTER_F5', 'Dynamic tail synced live session chat for top.chat=None card');
+  assert.equal(warmHitObj.chat_size, 123456, 'Dynamic tail synced live chat_size');
+  assert.equal(warmHitObj.date_last_chat, 1700111111111, 'Dynamic tail synced live date_last_chat');
+  assert.equal(warmHitObj.data.extensions.world, '星海织梦');
+  assert.ok(warmHitObj.json_data.includes('v1_lore'), 'Full json_data preserved intact');
+
+  // `[P1-1]` Switch to User B on same browser origin (`userBSettings` has no/different `idbScopeId`):
+  // MUST NOT see User A's warmHint or hit User A's IDB cache even with identical filename & ETag!
+  activeAccountSettings = userBSettings;
+  assert.equal(idbCache.hasWarmHint('星海织梦.png'), false, '[P1-1] User B must NOT see User A warmHint');
+  const userBRes = await idbMockHost.fetch('/api/characters/get', {
+    method: 'POST',
+    body: JSON.stringify({ avatar_url: '星海织梦.png' }),
+  });
+  await userBRes.json();
+  assert.equal(serverCharPostHits, 2, '[P1-1] User B fetched from server instead of reading User A IDB cache');
+
+  // Switch back to User A:
+  // `[P2-1]` Regression 1: User A ALREADY has `idbScopeId` and now clicks a SECOND uncached cold card (`斗破苍穹.png`).
+  // Must NOT block `POST /api/characters/get` behind a serial `HEAD` RTT, and must issue strictly 1 `HEAD`!
+  activeAccountSettings = userASettings;
+  const headBeforeCold2 = serverHeadHits;
+  const postBeforeCold2 = serverCharPostHits;
+  let releaseHeldHead = null;
+  holdHeadGate = new Promise((r) => {
+    releaseHeldHead = r;
+  });
+  const cold2Promise = idbMockHost.fetch('/api/characters/get', {
+    method: 'POST',
+    body: JSON.stringify({ avatar_url: '斗破苍穹.png' }),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(
+    serverCharPostHits,
+    postBeforeCold2 + 1,
+    '[P2-1] Uncached cold card MUST start POST /api/characters/get immediately without waiting for HEAD!'
+  );
+  assert.equal(serverHeadHits, headBeforeCold2 + 1, '[P2-1] Cold card issued strictly 1 parallel HEAD probe');
+  releaseHeldHead();
+  holdHeadGate = null;
+  await (await cold2Promise).json();
+
+  // `[P2-1]` Regression 2: Simulate external workshop PNG overwrite changing server ETag (`W/"99999-1002"`) on `星海织梦.png` ->
+  // must detect ETag mismatch AND reuse that exact HEAD validator (strictly 1 HEAD, zero duplicate 2nd HEAD)!
+  const headBeforeEtagChange = serverHeadHits;
+  serverEtag = 'W/"99999-1002"';
+  serverBookVer = 'v2_updated_on_disk';
+  const etagChangedRes = await idbMockHost.fetch('/api/characters/get', {
+    method: 'POST',
+    body: JSON.stringify({ avatar_url: '星海织梦.png' }),
+  });
+  const etagChangedObj = await etagChangedRes.json();
+  assert.equal(serverCharPostHits, postBeforeCold2 + 2, 'HEAD ETag change detected external PNG edit and bypassed stale cache!');
+  assert.equal(serverHeadHits, headBeforeEtagChange + 1, '[P2-1] ETag-mismatch Miss reused sampled HEAD with 0 duplicate HEAD calls!');
+  assert.ok(etagChangedObj.json_data.includes('v2_updated_on_disk'));
+
+  // Wait for `etagChangedRes` to store into IDB, then simulate `HEAD` returning 502 (`liveValidator === null`) ->
+  // MUST fall back to POST AND issue strictly 1 `HEAD` (no 2nd `HEAD` via `Promise.resolve(null)` reuse)!
+  const storedBeforeEtagRefresh = idbCache.stats.idbStoredCount;
+  await waitUntil(() => idbCache.stats.idbStoredCount > storedBeforeEtagRefresh && idbCache.hasWarmHint('星海织梦.png'));
+  const origIdbFetchForNullHead = idbMockHost.fetch;
+  let nullHeadCalls = 0;
+  idbMockHost.fetch = async (input, init) => {
+    const u = typeof input === 'string' ? input : input.url;
+    if (init?.method === 'HEAD' && u.startsWith('/characters/')) {
+      nullHeadCalls += 1;
+      return new Response(null, { status: 502 });
+    }
+    return origIdbFetchForNullHead(input, init);
+  };
+  // Note: `idbNetOpt` bound `origFetch` at install time, so test directly against a fresh optimizer wrapping this 502 HEAD host
+  const nullHeadOpt = new NetworkSaveOptimizer(() => activeAccountSettings, () => idbMockHost, idbCache);
+  const nullHeadCleanup = new CleanupRegistry();
+  nullHeadOpt.install(nullHeadCleanup);
+  const resAfter502Head = await idbMockHost.fetch('/api/characters/get', {
+    method: 'POST',
+    body: JSON.stringify({ avatar_url: '星海织梦.png' }),
+  });
+  await resAfter502Head.json();
+  assert.equal(nullHeadCalls, 1, '[P2-3] Failed HEAD (null validator) reused Promise.resolve(null) with strictly 1 HEAD call!');
+  nullHeadCleanup.runAll();
+  idbMockHost.fetch = origIdbFetchForNullHead;
+
+  // `[P2-1]` Round 2 Regression: calling `invalidateAllCharacters()` (or disabling `enableCharacterIdbCache`)
+  // WHILE `_executeStoreJob` is mid-compression MUST abort the store via `_storeEpoch` (zero late write-back & zero `idbScopeId` resurrection)!
+  const freshScopeSettings = { ...DEFAULT_SETTINGS };
+  const midCompressCache = new CharacterIdbCache(
+    () => freshScopeSettings,
+    () => ({ characters: [liveSessionShallow], eventTypes: {}, eventSource: null }),
+    () => {},
+    { idleDelayMs: 5, fallbackDelayMs: 5, disableWorker: true }
+  );
+  let releaseSlowCompress = null;
+  const slowCompressGate = new Promise((r) => {
+    releaseSlowCompress = r;
+  });
+  const origCompressMethod = midCompressCache._compressViaWorkerOrFallback.bind(midCompressCache);
+  midCompressCache._compressViaWorkerOrFallback = async (buf) => {
+    const out = await origCompressMethod(buf);
+    await slowCompressGate;
+    return out;
+  };
+  const rawSampleBuf = new TextEncoder().encode(makeCardJsonPayload()).buffer;
+  const execPromise = midCompressCache._executeStoreJob({
+    avatarUrl: '星海织梦.png',
+    rawBufPromise: Promise.resolve(rawSampleBuf),
+    headValidatorPromise: Promise.resolve('etag:W/"99999-1003"|len:31445260'),
+    startEpoch: 0,
+    getCurrentCharEpoch: () => 0,
+  });
+  await new Promise((r) => setTimeout(r, 25));
+  // User clicks "清空本机角色缓存" (`invalidateAllCharacters()`) while compression is in flight!
+  await midCompressCache.invalidateAllCharacters();
+  releaseSlowCompress();
+  await execPromise;
+  assert.equal('idbScopeId' in freshScopeSettings, false, '[P2-1] Mid-compression invalidateAllCharacters prevented late idbScopeId allocation');
+  assert.equal(midCompressCache.stats.cachedCardCount, 0, '[P2-1] Mid-compression invalidateAllCharacters prevented late IDB write-back');
+  assert.equal(midCompressCache.hasWarmHint('星海织梦.png'), false);
+  midCompressCache.dispose();
+
+  // `[P1-4c]` Immediately dispose & delete IDB while the 30ms idle store from `etagChangedRes` is still pending ->
+  // pending timer must be cancelled and MUST NOT resurrect IndexedDB!
+  idbCleanup.runAll();
+  globalThis.SillyTavern = { getContext: () => ({ extensionSettings: {} }) };
+  await cleanExtension();
+  delete globalThis.SillyTavern;
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(memIdbDatabases.size, 0, '[P1-4c] Pending idle store must NEVER resurrect deleted IndexedDB after cleanExtension()');
+  // Root tombstone check: calling `idbGetRaw` directly after `cleanExtension()` MUST reject without opening/recreating IDB!
+  await assert.rejects(() => idbGetRaw('any_key'), /tombstoned/i);
+  assert.equal(memIdbDatabases.size, 0, 'Tombstoned openLocalIdb prevented any post-clean DB recreation');
+  allowLocalIdbOpen();
+
+  // Direct helper unit check for `persistedChat` preservation & corrupt buffer safety
+  const persistedRaw = new TextEncoder().encode(
+    JSON.stringify({
+      name: '有档卡',
+      avatar: 'saved.png',
+      chat: '有档卡 - 固定存档',
+      json_data: JSON.stringify({ name: '有档卡', chat: '有档卡 - 固定存档' }),
+      date_added: 1,
+      chat_size: 2,
+      date_last_chat: 3,
+    })
+  ).buffer;
+  const built = await buildCompressedCharacterPrefix(persistedRaw);
+  assert.equal(built.persistedChat, '有档卡 - 固定存档');
+  assert.equal(await gunzipToArrayBufferSafe(new Uint8Array([1, 2, 3, 4])), null, 'Corrupt gzip bytes safely return null');
+
+  // 14. Post-`await idbSetRaw(indexKey)` concurrent `invalidateAllCharacters()` race (`[P2-1]` Round 4),
+  //     6-card LRU eviction cap, & mid-`indexedDB.open` tombstone close
+  allowLocalIdbOpen();
+  const suite14Settings = { ...DEFAULT_SETTINGS };
+  const suite14Chars = Array.from({ length: 7 }, (_, i) => ({
+    name: `测试卡${i + 1}`,
+    avatar: `card_${i + 1}.png`,
+    shallow: true,
+    chat: `测试卡${i + 1} - 存档`,
+    date_added: 1700000000000 + i,
+    chat_size: 100 + i,
+    date_last_chat: 1700000001000 + i,
+  }));
+  const suite14Cache = new CharacterIdbCache(
+    () => suite14Settings,
+    () => ({ characters: suite14Chars, eventTypes: {}, eventSource: null }),
+    () => {},
+    { idleDelayMs: 5, fallbackDelayMs: 5, disableWorker: true }
+  );
+
+  // 14a. Trigger `invalidateAllCharacters()` right while `await idbSetRaw(indexKey, kept)` is suspended
+  let releaseIdxPut = null;
+  let idxPutReachedResolve = null;
+  const idxPutReached = new Promise((r) => {
+    idxPutReachedResolve = r;
+  });
+  idbPutDelayHook = (k) => {
+    if (typeof k === 'string' && k.startsWith('__char_cache_idx_v1__::')) {
+      idxPutReachedResolve?.();
+      idbPutDelayHook = null;
+      return new Promise((r) => {
+        releaseIdxPut = r;
+      });
+    }
+    return Promise.resolve();
+  };
+  const raceBuf = new TextEncoder().encode(makeCardJsonPayload().replaceAll('星海织梦.png', 'card_1.png')).buffer;
+  const storeRacePromise = suite14Cache._executeStoreJob({
+    avatarUrl: 'card_1.png',
+    rawBufPromise: Promise.resolve(raceBuf),
+    headValidatorPromise: Promise.resolve('etag:W/"111-1"|len:1024'),
+    startEpoch: 0,
+    getCurrentCharEpoch: () => 0,
+  });
+  await idxPutReached;
+  const clearDuringIdxPutPromise = suite14Cache.invalidateAllCharacters();
+  releaseIdxPut();
+  const raceStoredResult = await storeRacePromise;
+  await clearDuringIdxPutPromise;
+  assert.equal(raceStoredResult, false, '[P2-1] Store job aborted when invalidateAllCharacters ran during await idbSetRaw(indexKey)');
+  assert.equal(suite14Cache.hasWarmHint('card_1.png'), false, '[P2-1] warmSet must remain empty after mid-idbSetRaw invalidation');
+  assert.equal(suite14Cache.stats.cachedCardCount, 0, '[P2-1] stats.cachedCardCount must stay 0 after mid-idbSetRaw invalidation');
+  assert.equal(suite14Cache.stats.cachedTotalCompressedBytes, 0, '[P2-1] stats.cachedTotalCompressedBytes must stay 0');
+
+  // 14b. Store 7 distinct cards sequentially -> enforce `MAX_CACHED_CHARACTERS = 6` LRU eviction (card_1 evicted, card_2..card_7 kept)
+  for (let i = 0; i < 7; i++) {
+    const av = `card_${i + 1}.png`;
+    const buf = new TextEncoder().encode(makeCardJsonPayload().replaceAll('星海织梦.png', av)).buffer;
+    const ok = await suite14Cache._executeStoreJob({
+      avatarUrl: av,
+      rawBufPromise: Promise.resolve(buf),
+      headValidatorPromise: Promise.resolve(`etag:W/"777-${i + 1}"|len:2048`),
+      startEpoch: 0,
+      getCurrentCharEpoch: () => 0,
+    });
+    assert.equal(ok, true);
+  }
+  assert.equal(suite14Cache.stats.cachedCardCount, 6, 'LRU enforces MAX_CACHED_CHARACTERS = 6');
+  assert.equal(suite14Cache.hasWarmHint('card_1.png'), false, 'Oldest 7th card (card_1.png) evicted from warmSet');
+  assert.equal(suite14Cache.hasWarmHint('card_7.png'), true, 'Newest card (card_7.png) retained in warmSet');
+  const evictedMiss = await suite14Cache.tryServeValidated('card_1.png', async () => new Response(null, {
+    status: 200,
+    headers: { 'Content-Type': 'image/png', ETag: 'W/"777-1"', 'Content-Length': '2048' },
+  }));
+  assert.equal(evictedMiss, null, 'Evicted card_1.png removed from IndexedDB');
+  const retainedHit = await suite14Cache.tryServeValidated('card_7.png', async () => new Response(null, {
+    status: 200,
+    headers: { 'Content-Type': 'image/png', ETag: 'W/"777-7"', 'Content-Length': '2048' },
+  }));
+  assert.ok(retainedHit instanceof Response, 'Retained card_7.png served from IndexedDB');
+
+  // `[P2]` Missing `Blob` capability guard MUST return null cleanly WITHOUT evicting valid IDB entry!
+  const savedBlobCtor = globalThis.Blob;
+  try {
+    // @ts-ignore
+    delete globalThis.Blob;
+    const noBlobRes = await suite14Cache.tryServeValidated('card_7.png', async () => {
+      throw new Error('Should short-circuit before HEAD when Blob unavailable');
+    });
+    assert.equal(noBlobRes, null);
+  } finally {
+    globalThis.Blob = savedBlobCtor;
+  }
+  assert.equal(suite14Cache.hasWarmHint('card_7.png'), true, 'Missing Blob capability must NEVER evict valid cached card');
+  suite14Cache.dispose();
+
+  // 14c. Mid-`indexedDB.open` tombstone race (`openLocalIdb` started 1ms before `cleanExtension()`)
+  let releaseOpenGate = null;
+  idbOpenDelayGate = new Promise((r) => {
+    releaseOpenGate = r;
+  });
+  const countBeforeMidOpen = idbClosedOnTombstoneCount;
+  const inFlightGetDuringClean = idbGetRaw('mid_open_key');
+  globalThis.SillyTavern = { getContext: () => ({ extensionSettings: {} }) };
+  const cleanPromiseMidOpen = cleanExtension();
+  idbOpenDelayGate = null;
+  releaseOpenGate();
+  await assert.rejects(() => inFlightGetDuringClean, /tombstoned/i);
+  await cleanPromiseMidOpen;
+  delete globalThis.SillyTavern;
+  assert.ok(idbClosedOnTombstoneCount > countBeforeMidOpen, 'Mid-open connection immediately closed on tombstone without transaction');
+  allowLocalIdbOpen();
+
+  // 14d. Multi-MB (> 2.5 MB, 40x WHATWG TransformStream 64KB highWaterMark) Gzip Backpressure Anti-Deadlock Regression
+  //      Verifies BOTH `gzipStringNative` (`settings/save`) and `buildCompressedCharacterPrefix` (`characters/get`)
+  //      pipe & drain concurrently via `Blob.stream().pipeThrough(CompressionStream)` with zero backpressure hang!
+  const multiMbChunk = Array.from({ length: 12000 }, (_, idx) => `entry_${idx}_${(idx * 2654435761) >>> 0}`).join('|');
+  const multiMbSettingsJson = JSON.stringify({
+    preset: multiMbChunk.repeat(10),
+    version: '1.5.0',
+  });
+  assert.ok(multiMbSettingsJson.length > 2_200_000, 'Multi-MB settings regression fixture exceeds 2.2 MB');
+  const gzMultiMbSettings = await gzipStringNative(multiMbSettingsJson, 2000);
+  assert.ok(gzMultiMbSettings && gzMultiMbSettings.gzipBytes > 0 && gzMultiMbSettings.gzipBytes < gzMultiMbSettings.rawBytes, 'Multi-MB settings Gzip completed without backpressure deadlock');
+
+  const multiMbCardBuf = new TextEncoder().encode(
+    JSON.stringify({
+      name: '巨型回归卡',
+      avatar: 'giant_regression.png',
+      data: { character_book: { content: multiMbChunk.repeat(12) } },
+      json_data: JSON.stringify({ name: '巨型回归卡' }),
+      chat: '巨型回归卡 - 存档',
+      date_added: 1,
+      chat_size: 2,
+      date_last_chat: 3,
+    })
+  ).buffer;
+  assert.ok(multiMbCardBuf.byteLength > 2_600_000, 'Multi-MB card regression fixture exceeds 2.6 MB');
+  const multiMbPrefix = await buildCompressedCharacterPrefix(multiMbCardBuf, 3000);
+  assert.ok(multiMbPrefix && multiMbPrefix.compressedBytes > 0, 'Multi-MB character card prefix Gzip completed without backpressure deadlock');
+  const multiMbDecomp = await gunzipToArrayBufferSafe(multiMbPrefix.prefixGzipBytes, 3000);
+  assert.ok(multiMbDecomp && multiMbDecomp.byteLength > 2_500_000, 'Multi-MB character card prefix gunzip roundtrip intact');
+
+  delete globalThis.indexedDB;
+
+  console.log(`ALL_V1_5_TESTS_PASSED (14 suites | HEAD-ETag IDB cache + 0-copy streams + 0 backpressure deadlock + 0 layout-thrash | 5000 lorebook entries in ${elapsedMs.toFixed(2)}ms)`);
 }
 
 runTests().catch((err) => {

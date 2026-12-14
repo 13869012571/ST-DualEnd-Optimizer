@@ -1,5 +1,5 @@
 /**
- * ST-DualEnd-Optimizer v1.4.0 (星枢 · 酒馆双端兼容与性能优化引擎)
+ * ST-DualEnd-Optimizer v1.5.0 (星枢 · 酒馆双端兼容与性能优化引擎)
  * Pure Host-Compatible Browser-side SillyTavern UI Extension for Local (Windows/macOS) & Cloud (Linux + BaiBaoKu) parity.
  *
  * Lifecycle Contract (`sillytavern-extension-dev`):
@@ -12,24 +12,22 @@
  */
 
 import { CleanupRegistry } from './src/cleanup.js';
-import { DualEndCompatBridge, destroyLocalIdb, formatBytes } from './src/compat-bridge.js';
+import { allowLocalIdbOpen, DualEndCompatBridge, destroyLocalIdb, formatBytes } from './src/compat-bridge.js';
 import { NetworkSaveOptimizer } from './src/network-optimizer.js';
 import { ChatDomVirtualizer } from './src/dom-virtualizer.js';
 import { StreamAndGpuStabilizer } from './src/stream-gpu-stabilizer.js';
 import { FastWorldbookInspector } from './src/worldbook-inspector.js';
 import { MobileQuickBar } from './src/mobile-quickbar.js';
-import {
-  FastLoadGovernor,
-  resolveEventTypes,
-  restoreHostPresetValuesInMemory,
-} from './src/fast-load-governor.js';
+import { FastLoadGovernor, resolveEventTypes, restoreHostPresetValuesInMemory } from './src/fast-load-governor.js';
 import { CardClickPrefetcher } from './src/card-prefetcher.js';
+import { CharacterIdbCache } from './src/character-idb-cache.js';
 
 export const EXTENSION_NAMESPACE = 'st_dual_end_optimizer';
 const MAX_HOT_FLOORS = 20;
 
 export const DEFAULT_SETTINGS = Object.freeze({
   enabled: true,
+  enableCharacterIdbCache: true,
   enableCardPrefetch: true,
   enableNetworkGzip: true,
   enableSettingsDedupe: true,
@@ -78,6 +76,8 @@ let pendingBootTimer = 0;
 
 /** @type {DualEndCompatBridge | null} */
 let bridgeInstance = null;
+/** @type {CharacterIdbCache | null} */
+let charIdbCacheInstance = null;
 /** @type {NetworkSaveOptimizer | null} */
 let netOptInstance = null;
 /** @type {CardClickPrefetcher | null} */
@@ -227,9 +227,12 @@ async function askUserConfirm(title, message) {
 
 /**
  * Mount extension drawer inside `#extensions_settings2` or `#extensions_settings`.
+ * By default (`preserveOpen = false`), avoids multi-MB `JSON.stringify` settings weight serialization while the
+ * drawer is collapsed, lazily computing exact weights the moment the user expands the drawer (`[P2-1c]`).
  * @param {CleanupRegistry} cleanup
+ * @param {{ preserveOpen?: boolean }} [options]
  */
-function mountSettingsUi(cleanup) {
+function mountSettingsUi(cleanup, { preserveOpen = false } = {}) {
   if (typeof document === 'undefined') return;
   const hostContainer =
     document.getElementById('extensions_settings2') ||
@@ -246,12 +249,17 @@ function mountSettingsUi(cleanup) {
   const wrapper = document.createElement('div');
   wrapper.id = 'st-deo-settings-root';
   wrapper.className = 'inline-drawer';
+  if (preserveOpen) {
+    wrapper.dataset.drawerOpen = '1';
+  }
+  const iconStateClass = preserveOpen ? 'up' : 'down';
+  const contentDisplayAttr = preserveOpen ? ' style="display: block;"' : '';
   wrapper.innerHTML = `
     <div class="inline-drawer-toggle inline-drawer-header">
       <b>星枢 · 酒馆双端优化引擎</b>
-      <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+      <div class="inline-drawer-icon fa-solid fa-circle-chevron-${iconStateClass} ${iconStateClass}"></div>
     </div>
-    <div class="inline-drawer-content">
+    <div class="inline-drawer-content"${contentDisplayAttr}>
       <div class="st-deo-settings-box">
         <div class="st-deo-env-card" id="st-deo-env-report">正在汇总双端运行态诊断...</div>
         <div class="st-deo-preset-status" id="st-deo-preset-status" hidden></div>
@@ -263,8 +271,12 @@ function mountSettingsUi(cleanup) {
 
         <div class="st-deo-grid">
           <label class="st-deo-check">
+            <input type="checkbox" data-key="enableCharacterIdbCache" ${cfg.enableCharacterIdbCache !== false ? 'checked' : ''} />
+            <span>角色卡体 <code>HEAD ETag</code> 强校验本机缓存（改卡即刻刷新 · 省去每次刷新重拉数 MB 角色卡）</span>
+          </label>
+          <label class="st-deo-check">
             <input type="checkbox" data-key="enableCardPrefetch" ${cfg.enableCardPrefetch ? 'checked' : ''} />
-            <span>点卡关键路径 <code>/api/chats/get</code> 并流（零后台偷跑抢带宽 · 仅在真点击时消掉串行等待）</span>
+            <span>点卡关键路径自适应并流（零拷贝流式直通 · 热卡同步并流世界书，冷卡避让小水管）</span>
           </label>
           <label class="st-deo-check">
             <input type="checkbox" data-key="enableAsyncImageDecode" ${cfg.enableAsyncImageDecode ? 'checked' : ''} />
@@ -330,6 +342,7 @@ function mountSettingsUi(cleanup) {
           <button type="button" class="st-deo-btn" id="st-deo-restore-fast" hidden>↩ 还原套用前宿主原值</button>
           <button type="button" class="st-deo-btn" id="st-deo-open-wb">📖 打开巨型世界书速查台</button>
           <button type="button" class="st-deo-btn" id="st-deo-probe-bbk">☁ 探测云端 BaiBaoKu 插件</button>
+          <button type="button" class="st-deo-btn" id="st-deo-clear-char-cache">🗑 清空本机角色缓存</button>
           <button type="button" class="st-deo-btn" id="st-deo-fix-wip" hidden>🛡 重置世界书分页为安全值(25)</button>
           <button type="button" class="st-deo-btn" id="st-deo-refresh-diag">🔄 刷新诊断</button>
           <button type="button" class="st-deo-btn" id="st-deo-export-cfg">⬇ 导出双端配置</button>
@@ -343,12 +356,19 @@ function mountSettingsUi(cleanup) {
   hostContainer.appendChild(wrapper);
   cleanup.add('remove-settings-panel', () => wrapper.remove());
 
-  const refreshDiagnosticsCard = () => {
+  const isDrawerCurrentlyOpen = () => {
+    if (wrapper.dataset.drawerOpen === '1') return true;
+    const contentEl = /** @type {HTMLElement | null} */ (wrapper.querySelector('.inline-drawer-content'));
+    return Boolean(contentEl && contentEl.style?.display && contentEl.style.display !== 'none');
+  };
+
+  const refreshDiagnosticsCard = ({ includeHeavyJson = isDrawerCurrentlyOpen(), forceRefreshHeavy = false } = {}) => {
     if (!wrapper.isConnected || !bridgeInstance) return;
     const card = wrapper.querySelector('#st-deo-env-report');
     if (!card) return;
-    const diag = bridgeInstance.getDiagnostics();
+    const diag = bridgeInstance.getDiagnostics({ includeHeavyJson, forceRefreshHeavy });
     const net = netOptInstance?.stats;
+    const idbStats = charIdbCacheInstance?.stats;
     const prefStats = cardPrefetchInstance?.stats;
     const coldCnt = virtualizerInstance?.coldFloorCount ?? 0;
     const liveIfr = virtualizerInstance?.liveIframeCount ?? 0;
@@ -383,9 +403,13 @@ function mountSettingsUi(cleanup) {
       .join(', ') || '无';
 
     const w = diag.settingsWeight;
-    const oaiWarn = w.oaiBytes > 2 * 1024 * 1024
-      ? ` <span style="color:#fbbf24;">（预设内嵌脚本 ${escapeHtml(formatBytes(w.thPresetBytes))}，已由 Gzip + 真实批次去重护航）</span>`
-      : '';
+    let settingsWeightLine = '<code>oai_settings</code> / <code>extension_settings</code>（展开面板自动按需审计，启动零阻塞）';
+    if (w.heavyMeasured) {
+      const oaiWarn = w.oaiBytes > 2 * 1024 * 1024
+        ? ` <span style="color:#fbbf24;">（预设内嵌脚本 ${escapeHtml(formatBytes(w.thPresetBytes))}，已由 Gzip + 真实批次去重护航）</span>`
+        : '';
+      settingsWeightLine = `<code>oai_settings</code> ${escapeHtml(formatBytes(w.oaiBytes))} + <code>extension_settings</code> ${escapeHtml(formatBytes(w.extBytes))}${oaiWarn}`;
+    }
 
     const thDepthText = w.thRenderDepth === 0 ? '0（全量不限）' : String(w.thRenderDepth ?? '-');
     const thDepthNote = diag.peerExtensions.tavernHelper
@@ -417,13 +441,30 @@ function mountSettingsUi(cleanup) {
     card.innerHTML = `
       <div><b>当前运行端：</b>${endLabel}</div>
       <div><b>首屏与流式审计：</b>服务端角色列表 ${lazyBadge} · 当前首屏楼层 <b>${escapeHtml(truncText)}</b> · 流式刷新率 <b>${escapeHtml(fpsText)}</b>${budgetHint}</div>
-      <div><b>设置体积审计：</b><code>oai_settings</code> ${escapeHtml(formatBytes(w.oaiBytes))} + <code>extension_settings</code> ${escapeHtml(formatBytes(w.extBytes))}${oaiWarn}</div>
+      <div><b>设置体积审计：</b>${settingsWeightLine}</div>
       <div><b>协同扩展识别：</b>${peers}${thDepthNote}</div>
-      <div><b>点卡关键路径并流：</b>真点击并流触发 <b>${(Number(prefStats?.clickPrefetchTriggers) || 0) + (Number(prefStats?.waterfallCollapseTriggers) || 0)}</b> 次 · 单飞/直供命中 <b>${Number(net?.prefetchHits) || 0}</b> 次（直供 <b>${escapeHtml(formatBytes(net?.prefetchBytesServed ?? 0))}</b> · 零后台抢带宽预热）</div>
+      <div><b>点卡秒进引擎：</b>本机 ETag 校验命中 <b>${Number(idbStats?.idbHits) || 0}</b> 次（省下载 <b>${escapeHtml(formatBytes(idbStats?.idbBytesServed ?? 0))}</b> · 已缓存 <b>${Number(idbStats?.cachedCardCount) || 0}</b> 卡 / ${escapeHtml(formatBytes(idbStats?.cachedTotalCompressedBytes ?? 0))}） · 并流触发 <b>${(Number(prefStats?.clickPrefetchTriggers) || 0) + (Number(prefStats?.waterfallCollapseTriggers) || 0) + (Number(prefStats?.worldOverlapTriggers) || 0)}</b> 次（单飞命中 <b>${Number(net?.prefetchHits) || 0}</b> 次）</div>
       <div><b>本次会话减负：</b>Gzip 压缩 ${Number(net?.compressedCount) || 0} 次 · 合并/拦截冗余保存 ${(Number(net?.dedupedSettingsCount) || 0) + (Number(net?.coalescedSettingsCount) || 0)} 次 · 省上传流量 <b>${escapeHtml(formatBytes(net?.bytesSaved ?? 0))}</b> · 离屏隔离冷楼层 <b>${Number(coldCnt) || 0}</b> 层</div>
       ${wipWarn}
     `;
   };
+
+  // Lazily measure multi-MB settings JSON the moment the user expands the drawer!
+  wrapper.querySelector('.inline-drawer-toggle')?.addEventListener('click', () => {
+    setTimeout(() => {
+      if (!wrapper.isConnected) return;
+      const iconEl = wrapper.querySelector('.inline-drawer-icon');
+      const contentEl = /** @type {HTMLElement | null} */ (wrapper.querySelector('.inline-drawer-content'));
+      const openNow = Boolean(
+        (iconEl && iconEl.classList.contains('up')) ||
+        (contentEl && contentEl.style?.display && contentEl.style.display !== 'none')
+      );
+      wrapper.dataset.drawerOpen = openNow ? '1' : '0';
+      if (openNow) {
+        refreshDiagnosticsCard({ includeHeavyJson: true });
+      }
+    }, 0);
+  });
 
   wrapper.addEventListener('change', (e) => {
     const target = e.target;
@@ -433,6 +474,10 @@ function mountSettingsUi(cleanup) {
     const numKey = target.dataset.numKey;
     if (boolKey) {
       settings[boolKey] = target.checked;
+      if ((boolKey === 'enableCharacterIdbCache' || boolKey === 'enabled') && !target.checked) {
+        charIdbCacheInstance?.invalidateAllCharacters().catch(() => {});
+        netOptInstance?.invalidateReadCache('characters');
+      }
     } else if (numKey && NUMERIC_BOUNDS[numKey]) {
       const clamped = normalizeNumericSetting(target.value, NUMERIC_BOUNDS[numKey]);
       settings[numKey] = clamped;
@@ -550,6 +595,19 @@ function mountSettingsUi(cleanup) {
     }
   });
 
+  wrapper.querySelector('#st-deo-clear-char-cache')?.addEventListener('click', async () => {
+    const btn = /** @type {HTMLButtonElement | null} */ (wrapper.querySelector('#st-deo-clear-char-cache'));
+    if (btn) btn.disabled = true;
+    try {
+      netOptInstance?.invalidateReadCache('characters');
+      await charIdbCacheInstance?.invalidateAllCharacters();
+      globalThis.toastr?.success?.('已清空本机缓存的角色卡数据', '星枢点卡缓存');
+      refreshDiagnosticsCard({ includeHeavyJson: true });
+    } finally {
+      if (btn && btn.isConnected) btn.disabled = false;
+    }
+  });
+
   wrapper.querySelector('#st-deo-fix-wip')?.addEventListener('click', () => {
     if (wbInspectorInstance?.resetNativePerPageToSafe()) {
       globalThis.toastr?.success?.('已将原生世界书每页显示条数重置为 25', '星枢防卡死保护');
@@ -560,13 +618,14 @@ function mountSettingsUi(cleanup) {
   wrapper.querySelector('#st-deo-refresh-diag')?.addEventListener('click', async () => {
     await bridgeInstance?.probeEnvironment({ manualNetworkProbe: false });
     virtualizerInstance?.runOptimizePass();
-    refreshDiagnosticsCard();
+    refreshDiagnosticsCard({ includeHeavyJson: true, forceRefreshHeavy: true });
   });
 
   wrapper.querySelector('#st-deo-export-cfg')?.addEventListener('click', () => {
+    if (typeof Blob !== 'function' || typeof URL?.createObjectURL !== 'function') return;
     const payload = {
       schema: EXTENSION_NAMESPACE,
-      version: '1.4.0',
+      version: '1.5.0',
       exportedAt: new Date().toISOString(),
       settings: pickExportableSettings(getSettings()),
     };
@@ -593,6 +652,7 @@ function mountSettingsUi(cleanup) {
       if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
         throw new Error('Profile root must be a JSON object');
       }
+      const wasOpen = isDrawerCurrentlyOpen();
       const settings = getSettings();
       applyValidatedSettings(incoming, settings);
       persistSettings();
@@ -600,7 +660,7 @@ function mountSettingsUi(cleanup) {
       loadGovernorInstance?.syncTemplateImages();
       virtualizerInstance?.runOptimizePass();
       quickBarInstance?.syncVisibility();
-      mountSettingsUi(cleanup);
+      mountSettingsUi(cleanup, { preserveOpen: wasOpen });
     } catch (err) {
       console.error('[ST-DualEnd-Optimizer] Invalid profile JSON:', err);
     } finally {
@@ -608,7 +668,7 @@ function mountSettingsUi(cleanup) {
     }
   });
 
-  refreshDiagnosticsCard();
+  refreshDiagnosticsCard({ includeHeavyJson: preserveOpen, forceRefreshHeavy: preserveOpen });
 }
 
 /**
@@ -616,6 +676,7 @@ function mountSettingsUi(cleanup) {
  */
 export async function bootRuntime() {
   if (booted || explicitlyDisabled) return;
+  allowLocalIdbOpen();
   const ctx = getHostContext();
   if (!ctx) return;
 
@@ -627,8 +688,9 @@ export async function bootRuntime() {
   ensureSettings(ctx);
 
   const bridge = new DualEndCompatBridge(getHostContext);
-  const netOpt = new NetworkSaveOptimizer(getSettings);
-  const cardPrefetch = new CardClickPrefetcher(getSettings, getHostContext, netOpt);
+  const charIdbCache = new CharacterIdbCache(getSettings, getHostContext, persistSettings);
+  const netOpt = new NetworkSaveOptimizer(getSettings, undefined, charIdbCache);
+  const cardPrefetch = new CardClickPrefetcher(getSettings, getHostContext, netOpt, charIdbCache);
   const loadGovernor = new FastLoadGovernor(getSettings, getHostContext);
   const virtualizer = new ChatDomVirtualizer(getSettings, bridge, loadGovernor, getHostContext);
   const streamGpu = new StreamAndGpuStabilizer(getSettings);
@@ -639,6 +701,7 @@ export async function bootRuntime() {
   });
 
   bridgeInstance = bridge;
+  charIdbCacheInstance = charIdbCache;
   netOptInstance = netOpt;
   cardPrefetchInstance = cardPrefetch;
   loadGovernorInstance = loadGovernor;
@@ -648,6 +711,7 @@ export async function bootRuntime() {
   quickBarInstance = quickBar;
 
   netOpt.install(cleanup);
+  charIdbCache.install(ctx, cleanup);
   cardPrefetch.install(ctx, cleanup);
   loadGovernor.install(ctx, cleanup);
   streamGpu.install(ctx, cleanup);
@@ -665,6 +729,10 @@ export async function bootRuntime() {
       openFastWorldbook: (name) => wbInspectorInstance?.openModal(name),
       applyFastLoadPreset: () => loadGovernorInstance?.applyFastLoadPreset(),
       restoreFastLoadPreset: () => loadGovernorInstance?.restoreFastLoadPreset(),
+      clearCharacterCache: () => {
+        netOptInstance?.invalidateReadCache('characters');
+        return charIdbCacheInstance?.invalidateAllCharacters();
+      },
     };
     cleanup.add('remove-global-bridge', () => {
       delete globalThis.STDualEndBridge;
@@ -684,6 +752,7 @@ export async function bootRuntime() {
  */
 export function activateExtension() {
   explicitlyDisabled = false;
+  allowLocalIdbOpen();
   if (booted) return;
 
   const ctx = getHostContext();
@@ -746,6 +815,7 @@ export function disableExtension() {
     activeCleanup = null;
   }
   bridgeInstance = null;
+  charIdbCacheInstance = null;
   netOptInstance = null;
   cardPrefetchInstance = null;
   loadGovernorInstance = null;

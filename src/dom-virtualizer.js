@@ -1,7 +1,9 @@
 /**
- * Chat Floor Off-Screen Containment, Two-Phase FastDOM Read/Write Batching & Streaming Freeze (v1.4.0)
+ * Chat Floor Off-Screen Containment, First-Paint Quiet Debounce, Two-Phase FastDOM Read/Write Batching & Streaming Freeze (v1.5.0)
  * - ZERO destructive `<iframe>` DOM removal: 100% compatible with third-party renderers (`div.TH-render`),
  *   `blob:` URL lifecycles, and stateful card scripts.
+ * - First-Paint Quiet Window (`360ms`): both chat lifecycle events AND `MutationObserver` route through `delayedPass()`,
+ *   guaranteeing `printMessages()` First Paint, `ST-Prompt-Template`, and `JS-Slash-Runner` iframe mounts are never preempted on frame 1.
  * - Strict Two-Phase FastDOM Read/Write separation:
  *   - Phase 1 (Read-Only): collects all floor states and measures `floor.offsetHeight` for newly-cold floors
  *     in a single layout pass BEFORE mutating any DOM styles or classes (eliminates 96x Layout Thrashing on 100-floor chats).
@@ -9,7 +11,7 @@
  *     optional external fold bars, and image decode attributes with ZERO layout reads.
  * - Stateless streaming freeze via `isHostGenerating(ctx, doc)` (`script.js:4430, 5575, 7079, 7088`) — immune to
  *   slash-command early-return deadlocks, pausing cold-floor passes during active streaming and running an async
- *   `280ms` post-generation pass on `GENERATION_ENDED` / `GENERATION_STOPPED`.
+ *   `360ms` post-generation pass on `GENERATION_ENDED` / `GENERATION_STOPPED`.
  * - Optional old-floor visual fold mounts its toggle bar inside `.mes_block` BEFORE `.mes_text` (NEVER inside
  *   `.mes_text`), guaranteeing `mesBlock.find('.mes_text').text()` (`script.js:8142`) is 100% unpolluted.
  */
@@ -18,6 +20,7 @@ import { isHostGenerating } from './fast-load-governor.js';
 
 const COLD_FLOOR_CLASS = 'st-deo-cold-floor';
 const FOLDED_FLOOR_CLASS = 'st-deo-folded-floor';
+const FIRST_PAINT_QUIET_DEBOUNCE_MS = 360;
 
 export class ChatDomVirtualizer {
   /**
@@ -32,7 +35,6 @@ export class ChatDomVirtualizer {
     this._loadGovernor = loadGovernor;
     this._getContext = getContextFn;
     this._scheduled = false;
-    this._pendingPostGenPass = false;
     this._rafId = 0;
     this._timerId = 0;
     this.coldFloorCount = 0;
@@ -54,7 +56,7 @@ export class ChatDomVirtualizer {
       this._timerId = setTimeout(() => {
         this._timerId = 0;
         this.scheduleOptimizePass();
-      }, 280);
+      }, FIRST_PAINT_QUIET_DEBOUNCE_MS);
     };
 
     const ev = ctx.eventTypes || ctx.event_types || {};
@@ -79,12 +81,12 @@ export class ChatDomVirtualizer {
     if (chatEl && typeof MutationObserver === 'function') {
       const obs = new MutationObserver((mutations) => {
         if (isHostGenerating(this._getContext?.(), chatEl.ownerDocument || globalThis.document)) {
-          this._pendingPostGenPass = true;
           return;
         }
         for (const m of mutations) {
           if (m.type === 'childList' && (m.addedNodes.length > 0 || m.removedNodes.length > 0)) {
-            this.scheduleOptimizePass();
+            // Route through `delayedPass()` so `printMessages()` First Paint & extension mounts are NEVER preempted on frame 1!
+            delayedPass();
             break;
           }
         }
@@ -103,7 +105,6 @@ export class ChatDomVirtualizer {
         this._rafId = 0;
       }
       this._scheduled = false;
-      this._pendingPostGenPass = false;
       this.clearFloorClasses();
     });
 
@@ -136,16 +137,13 @@ export class ChatDomVirtualizer {
     if (!chatEl) return;
 
     if (!cfg.enabled) {
-      this._pendingPostGenPass = false;
       this.clearFloorClasses(doc);
       return;
     }
 
     if (isHostGenerating(this._getContext?.(), doc)) {
-      this._pendingPostGenPass = true;
       return;
     }
-    this._pendingPostGenPass = false;
 
     const floors = Array.from(chatEl.querySelectorAll(':scope > .mes'));
     const total = floors.length;

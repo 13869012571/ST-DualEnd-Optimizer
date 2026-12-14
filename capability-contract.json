@@ -17,7 +17,7 @@
       "owner": "sillytavern",
       "symbol": "SillyTavern.getContext.characters",
       "required": false,
-      "fallback": "CardClickPrefetcher skips critical-path /api/chats/get parallelization while keeping all other host optimizations active."
+      "fallback": "Skips CharacterIdbCache live-metadata assembly and CardClickPrefetcher waterfall parallelization while keeping all other host optimizations active."
     },
     {
       "id": "request-headers",

@@ -10,8 +10,24 @@ export const IDB_NAME = 'st_dual_end_optimizer_kv_v1';
 const IDB_STORE = 'kv';
 const PROBE_CACHE_KEY = 'baibaoku_probe_v2';
 
+/**
+ * Module-level tombstone flag (`[P1-1]` Round 3 root-cause lock):
+ * Set synchronously at the start of `destroyLocalIdb()` during `cleanExtension()` so NO late in-flight
+ * `idbGetRaw`/`idbSetRaw`/`idbDeleteRaw`/`idbDeleteByPrefix` call can EVER invoke `indexedDB.open` and resurrect
+ * a deleted database; cleared explicitly by `allowLocalIdbOpen()` on fresh extension activation/boot.
+ */
+let _idbTombstoned = false;
+
+export function allowLocalIdbOpen() {
+  _idbTombstoned = false;
+}
+
 function openLocalIdb() {
   return new Promise((resolve, reject) => {
+    if (_idbTombstoned) {
+      reject(new Error('IndexedDB tombstoned during cleanExtension'));
+      return;
+    }
     if (typeof indexedDB === 'undefined') {
       reject(new Error('IndexedDB unavailable'));
       return;
@@ -23,12 +39,24 @@ function openLocalIdb() {
         db.createObjectStore(IDB_STORE);
       }
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      if (_idbTombstoned) {
+        try {
+          db?.close?.();
+        } catch {
+          // Ignore close error
+        }
+        reject(new Error('IndexedDB tombstoned during cleanExtension'));
+        return;
+      }
+      resolve(db);
+    };
     req.onerror = () => reject(req.error || new Error('IndexedDB open error'));
   });
 }
 
-async function idbGet(fullKey) {
+export async function idbGetRaw(fullKey) {
   const db = await openLocalIdb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(IDB_STORE, 'readonly');
@@ -44,7 +72,7 @@ async function idbGet(fullKey) {
   });
 }
 
-async function idbSet(fullKey, value) {
+export async function idbSetRaw(fullKey, value) {
   const db = await openLocalIdb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(IDB_STORE, 'readwrite');
@@ -60,7 +88,7 @@ async function idbSet(fullKey, value) {
   });
 }
 
-async function idbDelete(fullKey) {
+export async function idbDeleteRaw(fullKey) {
   const db = await openLocalIdb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(IDB_STORE, 'readwrite');
@@ -77,10 +105,45 @@ async function idbDelete(fullKey) {
 }
 
 /**
+ * Delete all keys starting with `prefix` inside the shared `v1` `'kv'` object store.
+ * @param {string} prefix
+ * @returns {Promise<number>} Number of deleted records
+ */
+export async function idbDeleteByPrefix(prefix) {
+  if (!prefix) return 0;
+  const db = await openLocalIdb();
+  return new Promise((resolve, reject) => {
+    let deleted = 0;
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    const store = tx.objectStore(IDB_STORE);
+    const req = store.openCursor();
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (cursor) {
+        if (typeof cursor.key === 'string' && cursor.key.startsWith(prefix)) {
+          cursor.delete();
+          deleted += 1;
+        }
+        cursor.continue();
+      }
+    };
+    tx.oncomplete = () => {
+      db.close();
+      resolve(deleted);
+    };
+    tx.onerror = () => {
+      db.close();
+      reject(tx.error);
+    };
+  });
+}
+
+/**
  * Delete the extension's IndexedDB database on `clean` / uninstall.
  * @returns {Promise<void>}
  */
 export function destroyLocalIdb() {
+  _idbTombstoned = true;
   return new Promise((resolve) => {
     if (typeof indexedDB === 'undefined') {
       resolve();
@@ -98,27 +161,47 @@ export function destroyLocalIdb() {
 }
 
 /**
- * Safely estimate serialized UTF-8 JSON byte size without crashing on circular refs.
+ * Compute exact UTF-8 byte length of a JS string without allocating a multi-MB Uint8Array copy.
+ * @param {string} str
+ * @returns {number}
+ */
+export function utf8ByteLengthFast(str) {
+  if (typeof str !== 'string' || str.length === 0) return 0;
+  if (typeof Buffer !== 'undefined' && typeof Buffer.byteLength === 'function') {
+    return Buffer.byteLength(str, 'utf8');
+  }
+  if (typeof Blob === 'function') {
+    return new Blob([str]).size;
+  }
+  return typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(str).byteLength : str.length;
+}
+
+/**
+ * Safely estimate serialized UTF-8 JSON byte size:
+ * - Fast path: native C++ `JSON.stringify(obj)` (no JS replacer callback overhead) + zero-copy `utf8ByteLengthFast`.
+ * - Fallback path: `WeakSet` circular-reference replacer only when `JSON.stringify` throws.
  * @param {any} obj
  * @returns {number}
  */
 export function estimateJsonBytes(obj) {
   if (obj === undefined || obj === null) return 0;
   try {
-    const seen = new WeakSet();
-    const json = JSON.stringify(obj, (_k, val) => {
-      if (typeof val === 'object' && val !== null) {
-        if (seen.has(val)) return '[Circular]';
-        seen.add(val);
-      }
-      return val;
-    });
-    if (!json) return 0;
-    return typeof TextEncoder !== 'undefined'
-      ? new TextEncoder().encode(json).byteLength
-      : json.length;
+    const fastJson = JSON.stringify(obj);
+    return fastJson ? utf8ByteLengthFast(fastJson) : 0;
   } catch {
-    return 0;
+    try {
+      const seen = new WeakSet();
+      const safeJson = JSON.stringify(obj, (_k, val) => {
+        if (typeof val === 'object' && val !== null) {
+          if (seen.has(val)) return '[Circular]';
+          seen.add(val);
+        }
+        return val;
+      });
+      return safeJson ? utf8ByteLengthFast(safeJson) : 0;
+    } catch {
+      return 0;
+    }
   }
 }
 
@@ -185,6 +268,8 @@ export class DualEndCompatBridge {
     this.hasMessageFormatter = false;
     this.isMobileDevice = false;
     this._memoryFallback = new Map();
+    /** @type {{ measuredAt: number, oaiBytes: number, extBytes: number, thPresetBytes: number } | null} */
+    this._heavyWeightCache = null;
   }
 
   /**
@@ -238,7 +323,7 @@ export class DualEndCompatBridge {
     }
 
     this.storageBackend = this.baibaokuOnline ? 'baibaoku-detected+idb' : 'indexeddb';
-    return this.getDiagnostics();
+    return this.getDiagnostics({ includeHeavyJson: false });
   }
 
   /**
@@ -276,7 +361,7 @@ export class DualEndCompatBridge {
   async kvGet(namespace, key) {
     const fullKey = `${namespace}::${key}`;
     try {
-      const val = await idbGet(fullKey);
+      const val = await idbGetRaw(fullKey);
       if (val !== null && val !== undefined) return val;
     } catch {
       // Fall back to in-memory map
@@ -288,7 +373,7 @@ export class DualEndCompatBridge {
     const fullKey = `${namespace}::${key}`;
     this._memoryFallback.set(fullKey, value);
     try {
-      await idbSet(fullKey, value);
+      await idbSetRaw(fullKey, value);
     } catch {
       // Keep in-memory fallback
     }
@@ -299,18 +384,52 @@ export class DualEndCompatBridge {
     const fullKey = `${namespace}::${key}`;
     this._memoryFallback.delete(fullKey);
     try {
-      await idbDelete(fullKey);
+      await idbDeleteRaw(fullKey);
     } catch {
       // Ignore
     }
     return true;
   }
 
-  measureSettingsWeight() {
+  /**
+   * Measure host settings weight.
+   * When `includeHeavyJson === false` (closed drawer at boot), skips multi-MB `oai_settings`/`extension_settings`
+   * serialization so `APP_READY` stays sub-millisecond; computes and caches for 15s when drawer opens or refreshes.
+   * @param {{ includeHeavyJson?: boolean, forceRefreshHeavy?: boolean }} [options]
+   */
+  measureSettingsWeight({ includeHeavyJson = true, forceRefreshHeavy = false } = {}) {
     const ctx = this._getContext?.() || {};
-    const oaiBytes = estimateJsonBytes(ctx.chatCompletionSettings);
-    const extBytes = estimateJsonBytes(ctx.extensionSettings);
-    const thPresetBytes = estimateJsonBytes(ctx.chatCompletionSettings?.extensions?.tavern_helper);
+    let oaiBytes = 0;
+    let extBytes = 0;
+    let thPresetBytes = 0;
+    let heavyMeasured = false;
+
+    const now = Date.now();
+    if (includeHeavyJson) {
+      if (!forceRefreshHeavy && this._heavyWeightCache && now - this._heavyWeightCache.measuredAt < 15000) {
+        oaiBytes = this._heavyWeightCache.oaiBytes;
+        extBytes = this._heavyWeightCache.extBytes;
+        thPresetBytes = this._heavyWeightCache.thPresetBytes;
+        heavyMeasured = true;
+      } else {
+        oaiBytes = estimateJsonBytes(ctx.chatCompletionSettings);
+        extBytes = estimateJsonBytes(ctx.extensionSettings);
+        thPresetBytes = estimateJsonBytes(ctx.chatCompletionSettings?.extensions?.tavern_helper);
+        this._heavyWeightCache = {
+          measuredAt: now,
+          oaiBytes,
+          extBytes,
+          thPresetBytes,
+        };
+        heavyMeasured = true;
+      }
+    } else if (this._heavyWeightCache) {
+      oaiBytes = this._heavyWeightCache.oaiBytes;
+      extBytes = this._heavyWeightCache.extBytes;
+      thPresetBytes = this._heavyWeightCache.thPresetBytes;
+      heavyMeasured = true;
+    }
+
     const thRenderDepth =
       ctx.extensionSettings?.tavern_helper?.iframe_render?.depth ??
       ctx.extensionSettings?.tavern_helper?.render?.depth ??
@@ -331,6 +450,7 @@ export class DualEndCompatBridge {
       oaiBytes,
       extBytes,
       thPresetBytes,
+      heavyMeasured,
       thRenderDepth,
       chatTruncation,
       streamingFps,
@@ -341,8 +461,11 @@ export class DualEndCompatBridge {
     };
   }
 
-  getDiagnostics() {
-    const weight = this.measureSettingsWeight();
+  /**
+   * @param {{ includeHeavyJson?: boolean, forceRefreshHeavy?: boolean }} [options]
+   */
+  getDiagnostics(options = {}) {
+    const weight = this.measureSettingsWeight(options);
     return {
       baibaokuOnline: this.baibaokuOnline,
       baibaokuVersion: this.baibaokuVersion,
