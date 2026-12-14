@@ -16,10 +16,12 @@ export class ChatDomVirtualizer {
   /**
    * @param {() => any} getSettingsFn
    * @param {import('./compat-bridge.js').DualEndCompatBridge} bridge
+   * @param {import('./fast-load-governor.js').FastLoadGovernor | null} [loadGovernor]
    */
-  constructor(getSettingsFn, bridge) {
+  constructor(getSettingsFn, bridge, loadGovernor = null) {
     this._getSettings = getSettingsFn;
     this._bridge = bridge;
+    this._loadGovernor = loadGovernor;
     this._scheduled = false;
     this._rafId = 0;
     this._timerId = 0;
@@ -41,7 +43,7 @@ export class ChatDomVirtualizer {
       }, 280);
     };
 
-    const ev = ctx.event_types || {};
+    const ev = ctx.eventTypes || ctx.event_types || {};
     for (const key of [
       'CHAT_CHANGED',
       'CHARACTER_MESSAGE_RENDERED',
@@ -125,6 +127,7 @@ export class ChatDomVirtualizer {
 
     let coldCnt = 0;
     let iframeCnt = 0;
+    const coldFloors = [];
 
     for (let i = 0; i < total; i++) {
       const floor = /** @type {HTMLElement} */ (floors[i]);
@@ -159,6 +162,7 @@ export class ChatDomVirtualizer {
           floor.classList.add(COLD_FLOOR_CLASS);
         }
         coldCnt += 1;
+        coldFloors.push(floor);
       } else {
         floor.classList.remove(COLD_FLOOR_CLASS);
       }
@@ -191,6 +195,7 @@ export class ChatDomVirtualizer {
 
     this.coldFloorCount = coldCnt;
     this.liveIframeCount = iframeCnt;
+    this._loadGovernor?.optimizeColdFloorImages(coldFloors);
   }
 
   /**

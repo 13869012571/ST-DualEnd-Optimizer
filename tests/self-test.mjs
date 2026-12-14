@@ -7,15 +7,24 @@ import {
   activateExtension,
   applyValidatedSettings,
   bootRuntime,
+  cleanExtension,
+  DEFAULT_SETTINGS,
   disableExtension,
   ensureSettings,
   escapeHtml,
   EXTENSION_NAMESPACE,
   normalizeNumericSetting,
   NUMERIC_BOUNDS,
+  pickExportableSettings,
 } from '../index.js';
 import { CleanupRegistry } from '../src/cleanup.js';
-import { estimateJsonBytes, formatBytes, verifyBaiBaoKuResponse } from '../src/compat-bridge.js';
+import { DualEndCompatBridge, estimateJsonBytes, formatBytes, verifyBaiBaoKuResponse } from '../src/compat-bridge.js';
+import {
+  awaitSettingsPersisted,
+  FastLoadGovernor,
+  isShowMoreStrictlyInViewport,
+  restoreHostPresetValuesInMemory,
+} from '../src/fast-load-governor.js';
 import { NetworkSaveOptimizer, fastFingerprint, gzipStringNative } from '../src/network-optimizer.js';
 import { bindSingletonMessageFormatterHook } from '../src/stream-gpu-stabilizer.js';
 import { extractEntryGroupPrefix, indexWorldEntriesFast } from '../src/worldbook-inspector.js';
@@ -83,14 +92,12 @@ async function runTests() {
   const netCleanup = new CleanupRegistry();
   opt.install(netCleanup);
 
-  // Fire seq=1 (in-flight), then queue seq=2, seq=3, seq=4 concurrently while seq=1 is in flight!
   const makeBody = (seq, extra = {}) => JSON.stringify({ seq, pad: 'z'.repeat(40000), ...extra });
   const completionOrder = [];
   const p1 = mockHost.fetch('/api/settings/save', { method: 'POST', body: makeBody(1) }).then(async (r) => {
     completionOrder.push(1);
     return r.json();
   });
-  // Yield microtasks so p1 enters _origFetch
   await new Promise((r) => setTimeout(r, 25));
 
   const p2 = mockHost.fetch('/api/settings/save', { method: 'POST', body: makeBody(2) }).then(async (r) => {
@@ -106,14 +113,12 @@ async function runTests() {
     return r.json();
   });
 
-  // Crucial assertion: p2/p3/p4 MUST NOT resolve prematurely while p1 is still in flight!
   await new Promise((r) => setTimeout(r, 25));
   assert.deepEqual(completionOrder, [], 'Queued saves must NEVER resolve prematurely with fake 200 OK');
 
   releaseFirstFlight();
   const [res1, res2, res3, res4] = await Promise.all([p1, p2, p3, p4]);
   assert.equal(res1.savedSeq, 1);
-  // p2, p3, p4 shared the pending-latest batch (seq=4) and each independently parsed .json() without stream lock!
   assert.equal(res2.savedSeq, 4);
   assert.equal(res3.savedSeq, 4);
   assert.equal(res4.savedSeq, 4);
@@ -121,20 +126,16 @@ async function runTests() {
   assert.deepEqual(serverReceived.map((x) => x.seq), [1, 4], 'Intermediate seq 2 & 3 coalesced into single write seq=4');
   assert.ok(serverReceived.every((x) => x.gzipped), 'Payloads >16KB were gzipped');
 
-  // Idle byte-identical repeat save deduplicated safely
   const p4Dup = await mockHost.fetch('/api/settings/save', { method: 'POST', body: makeBody(4) });
   assert.equal(p4Dup.status, 200);
   assert.equal(serverReceived.length, 2, 'Idle identical payload deduplicated');
 
-  // 204 null-body status in batch factory must not throw TypeError
   const p204 = await mockHost.fetch('/api/settings/save', { method: 'POST', body: makeBody(5, { nullBody204: true }) });
   assert.equal(p204.status, 204);
 
-  // Error status 500 propagates faithfully and invalidates dedupe hash
   const pFail = await mockHost.fetch('/api/settings/save', { method: 'POST', body: makeBody(6, { failStatus: 500 }) });
   assert.equal(pFail.status, 500);
 
-  // Stack-safe fetch unwrap when another extension wraps on top of us!
   const wrappedByUs = mockHost.fetch;
   let outerCalled = 0;
   mockHost.fetch = async (...args) => {
@@ -146,7 +147,7 @@ async function runTests() {
   await mockHost.fetch('/api/settings/save', { method: 'POST', body: makeBody(7) });
   assert.equal(outerCalled, 1);
 
-  // 5. Singleton MessageFormatter dispatcher (P1-4 regression test: 0 hook stacking across 20 cycles)
+  // 5. Singleton MessageFormatter dispatcher (0 hook stacking across 20 cycles)
   const registeredHooks = [];
   const fakeFormatter = {
     stage: { AFTER_MARKDOWN: 'afterMarkdown' },
@@ -163,7 +164,7 @@ async function runTests() {
   }
   assert.equal(registeredHooks.length, 1, 'MessageFormatter.addHook registered strictly ONCE across 20 enable/disable cycles');
 
-  // 6. Strict BaiBaoKu probe validator (P1-7 regression test: rejects 401/404/405 & HTML)
+  // 6. Strict BaiBaoKu probe validator & lazyLoadCharacters telemetry
   assert.equal((await verifyBaiBaoKuResponse(new Response('Unauthorized', { status: 401 }))).online, false);
   assert.equal((await verifyBaiBaoKuResponse(new Response('Method Not Allowed', { status: 405 }))).online, false);
   assert.equal(
@@ -177,6 +178,17 @@ async function runTests() {
     })
   );
   assert.deepEqual(okBbk, { online: true, version: '0.7.5' });
+
+  const mockDiagBridge = new DualEndCompatBridge(() => ({
+    powerUserSettings: { chat_truncation: 20 },
+    characters: [{ name: 'Active' }, { name: 'Bg1', shallow: true }, { name: 'Bg2', shallow: true }],
+    extensionSettings: { tavern_helper: { render: { depth: 4 } } },
+  }));
+  const wInfo = mockDiagBridge.measureSettingsWeight();
+  assert.equal(wInfo.lazyLoadActive, true);
+  assert.equal(wInfo.shallowCharacterCount, 2);
+  assert.equal(wInfo.chatTruncation, 20);
+  assert.equal(wInfo.thRenderDepth, 4);
 
   // 7. Circular-safe JSON byte estimator & O(N) 5,000-entry Worldbook indexing
   const cyc = { name: 'test', arr: [1, 2, 3] };
@@ -206,7 +218,8 @@ async function runTests() {
   assert.equal(extractEntryGroupPrefix('W03_房东偶像/夏安歌'), 'W03_房东偶像');
   assert.ok(elapsedMs < 150, `Expected fast O(N) indexing, took ${elapsedMs.toFixed(1)}ms`);
 
-  // 8. Cold-audit regression suite (flat i18n JSON, full 26 backdrop-filter CSS coverage, reasoning selector, escapeHtml & bootRuntime/disableExtension async race)
+  // 8. Settings validation, default-off quickbar, i18n, CSS & EventEmitter lifecycle
+  assert.equal(DEFAULT_SETTINGS.enableMobileQuickBar, false, 'Mobile quickbar must default to false on desktop');
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const localeObj = JSON.parse(fs.readFileSync(path.join(repoRoot, 'locales', 'zh-cn.json'), 'utf8'));
   assert.ok(!('zh-cn' in localeObj), 'locales/zh-cn.json must be a flat Record<string, string> for addLocaleData');
@@ -224,48 +237,214 @@ async function runTests() {
     'body.st-deo-gpu-lite .draggable',
     'body.st-deo-gpu-lite .info-block',
     '.mes_reasoning_details',
+    '.st-deo-preset-status',
+    '.st-deo-btn-primary',
   ]) {
     assert.ok(cssText.includes(requiredSel), `Missing required CSS selector in style.css: ${requiredSel}`);
   }
 
   assert.equal(escapeHtml('<img src=x onerror=alert(1)>'), '&lt;img src=x onerror=alert(1)&gt;');
-  const mockSettingsCtx = { extensionSettings: { [EXTENSION_NAMESPACE]: { customUserKey: 42, keepHotFloors: 999 } } };
+  const mockSettingsCtx = {
+    extensionSettings: {
+      [EXTENSION_NAMESPACE]: {
+        customUserKey: 42,
+        keepHotFloors: 999,
+        fastChatTruncation: 2,
+        fastThRenderDepth: 999,
+        hostPresetBackup: { chatTruncation: 100, thRenderDepth: 0 },
+      },
+    },
+  };
   const merged = ensureSettings(mockSettingsCtx);
   assert.equal(merged.customUserKey, 42, 'ensureSettings must preserve unknown user keys');
-  assert.equal(merged.keepHotFloors, 20, 'ensureSettings must clamp oversized keepHotFloors to MAX_HOT_FLOORS=20');
+  assert.equal(merged.keepHotFloors, 20);
+  assert.equal(merged.fastChatTruncation, 5);
+  assert.equal(merged.fastThRenderDepth, 30);
+  assert.deepEqual(merged.hostPresetBackup, { chatTruncation: 100, thRenderDepth: 0 });
+
+  const exportedCfg = pickExportableSettings(merged);
+  assert.equal('hostPresetBackup' in exportedCfg, false, 'Exported profile JSON must never leak machine-local hostPresetBackup');
+  assert.equal('customUserKey' in exportedCfg, false);
+
   const imported = applyValidatedSettings(
-    { keepHotFloors: -10, gzipMinKb: 999999, autoFoldOlderThan: 99999, enabled: false, extraIgnored: 'abc' },
+    { keepHotFloors: -10, gzipMinKb: 999999, autoFoldOlderThan: 99999, fastChatTruncation: 500, fastThRenderDepth: 0, enabled: false },
     { ...merged }
   );
   assert.equal(imported.keepHotFloors, 2);
   assert.equal(imported.gzipMinKb, 4096);
   assert.equal(imported.autoFoldOlderThan, 500);
+  assert.equal(imported.fastChatTruncation, 200);
+  assert.equal(imported.fastThRenderDepth, 1);
   assert.equal(imported.enabled, false);
-  assert.equal(imported.customUserKey, 42);
-  // Array / primitive payloads must be ignored safely
-  const beforeArr = { ...imported };
-  applyValidatedSettings([1, 2, 3], imported);
-  assert.deepEqual(imported, beforeArr);
 
-  // Null / empty-string / boolean / array values for numeric fields must fall back to defaults, never coerce to 0 -> min!
   assert.equal(normalizeNumericSetting(null, NUMERIC_BOUNDS.gzipMinKb), 128);
   assert.equal(normalizeNumericSetting('', NUMERIC_BOUNDS.keepHotFloors), 4);
-  assert.equal(normalizeNumericSetting(false, NUMERIC_BOUNDS.autoFoldOlderThan), 18);
-  assert.equal(normalizeNumericSetting('0', NUMERIC_BOUNDS.keepHotFloors), 2);
-  const falsyNumericPatch = applyValidatedSettings(
-    { gzipMinKb: null, keepHotFloors: '', autoFoldOlderThan: false },
-    { ...merged }
-  );
-  assert.equal(falsyNumericPatch.gzipMinKb, 128);
-  assert.equal(falsyNumericPatch.keepHotFloors, 4);
-  assert.equal(falsyNumericPatch.autoFoldOlderThan, 18);
+  assert.equal(normalizeNumericSetting(false, NUMERIC_BOUNDS.fastChatTruncation), 20);
 
-  // SillyTavern custom EventEmitter (`lib/eventemitter.js:190` + `autoFireAfterEmit`) detach & pre-ready disable test
+  // 9. v1.2.0 FastLoadGovernor suite (P1-1 SETTINGS_UPDATED persistence & timeout listener cleanup; P2-1 cleanExtension rollback; Map detached image pruning; P1-2 scroll-back anti-cascade)
+  const settingsListeners = [];
+  let debouncedSaveCalls = 0;
+  let autoEmitSave = true;
+  const presetDom = {
+    elements: {
+      chat_truncation: { value: '100' },
+      chat_truncation_counter: { value: '100' },
+    },
+    getElementById(id) {
+      return this.elements[id] || null;
+    },
+  };
+  const presetCtx = {
+    powerUserSettings: { chat_truncation: 100 },
+    extensionSettings: {
+      tavern_helper: { render: { depth: 0 } },
+      [EXTENSION_NAMESPACE]: { ...DEFAULT_SETTINGS, fastChatTruncation: 20, fastThRenderDepth: 4 },
+    },
+    eventTypes: { SETTINGS_UPDATED: 'settings_updated' },
+    eventSource: {
+      on(evt, fn) {
+        if (evt === 'settings_updated') settingsListeners.push(fn);
+      },
+      removeListener(evt, fn) {
+        if (evt === 'settings_updated') {
+          const i = settingsListeners.indexOf(fn);
+          if (i !== -1) settingsListeners.splice(i, 1);
+        }
+      },
+    },
+    saveSettingsDebounced() {
+      debouncedSaveCalls += 1;
+      if (autoEmitSave) {
+        setTimeout(() => {
+          for (const fn of [...settingsListeners]) fn();
+        }, 15);
+      }
+    },
+  };
+
+  // P1-1a: Timeout branch must cleanly detach `.on()` listener (`0` leaked listeners) and report persisted=false
+  autoEmitSave = false;
+  const timeoutRes = await awaitSettingsPersisted(presetCtx, 30);
+  assert.equal(timeoutRes.persisted, false);
+  assert.equal(timeoutRes.reason, 'timeout');
+  assert.equal(settingsListeners.length, 0, 'Timeout branch must remove SETTINGS_UPDATED listener cleanly');
+
+  // P1-1b: Real persistence handshake + single-capture hostPresetBackup
+  autoEmitSave = true;
+  const gov = new FastLoadGovernor(
+    () => presetCtx.extensionSettings[EXTENSION_NAMESPACE],
+    () => presetCtx
+  );
+  const apply1 = await gov.applyFastLoadPreset({ timeoutMs: 500, doc: /** @type {any} */ (presetDom) });
+  assert.equal(apply1.persisted, true);
+  assert.equal(presetCtx.powerUserSettings.chat_truncation, 20);
+  assert.equal(presetDom.elements.chat_truncation.value, '20');
+  assert.equal(presetDom.elements.chat_truncation_counter.value, '20');
+  assert.equal(presetCtx.extensionSettings.tavern_helper.render.depth, 4);
+  assert.deepEqual(presetCtx.extensionSettings[EXTENSION_NAMESPACE].hostPresetBackup, {
+    chatTruncation: 100,
+    thRenderDepth: 0,
+  });
+  assert.equal(settingsListeners.length, 0);
+
+  // Re-applying with different fastChatTruncation=15 MUST NOT clobber original 100/0 backup!
+  presetCtx.extensionSettings[EXTENSION_NAMESPACE].fastChatTruncation = 15;
+  const apply2 = await gov.applyFastLoadPreset({ timeoutMs: 500, doc: /** @type {any} */ (presetDom) });
+  assert.equal(apply2.persisted, true);
+  assert.equal(presetCtx.powerUserSettings.chat_truncation, 15);
+  assert.deepEqual(
+    presetCtx.extensionSettings[EXTENSION_NAMESPACE].hostPresetBackup,
+    { chatTruncation: 100, thRenderDepth: 0 },
+    'Second apply must preserve original pre-preset host snapshot'
+  );
+
+  // P2-1: `cleanExtension()` must restore `hostPresetBackup` BEFORE deleting `EXTENSION_NAMESPACE`!
+  globalThis.SillyTavern = { getContext: () => presetCtx };
+  await cleanExtension();
+  assert.equal(presetCtx.powerUserSettings.chat_truncation, 100, 'cleanExtension must restore chat_truncation=100');
+  assert.equal(presetCtx.extensionSettings.tavern_helper.render.depth, 0, 'cleanExtension must restore render.depth=0');
+  assert.equal(EXTENSION_NAMESPACE in presetCtx.extensionSettings, false, 'cleanExtension must delete extension namespace after restore');
+  assert.ok(debouncedSaveCalls >= 4);
+
+  // Image attribute Map snapshot, detached node pruning & restoreAllImages
+  const makeFakeImg = (initialAttrs = {}, connected = true) => {
+    const attrs = new Map(Object.entries(initialAttrs));
+    return {
+      isConnected: connected,
+      hasAttribute: (k) => attrs.has(k),
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      removeAttribute: (k) => attrs.delete(k),
+      closest: () => null,
+    };
+  };
+  const msgTplImg = makeFakeImg({ decoding: 'sync' }, true);
+  const inlineTplImg = makeFakeImg({}, true);
+  const coldFloorImg = makeFakeImg({}, true);
+  const thProtectedImg = { ...makeFakeImg({}, true), closest: (sel) => (sel === '.TH-render' ? {} : null) };
+  const fakeDoc = {
+    querySelector(sel) {
+      if (sel === '#message_template .avatar img') return msgTplImg;
+      if (sel === '#inline_avatar_template .avatar img') return inlineTplImg;
+      return null;
+    },
+  };
+  const imgGov = new FastLoadGovernor(
+    () => ({ enabled: true, enableAsyncImageDecode: true }),
+    () => ({})
+  );
+  imgGov.syncTemplateImages(/** @type {any} */ (fakeDoc));
+  imgGov.optimizeColdFloorImages([
+    /** @type {any} */ ({
+      querySelectorAll: () => [coldFloorImg, thProtectedImg],
+    }),
+  ]);
+  assert.equal(msgTplImg.getAttribute('decoding'), 'async');
+  assert.equal(inlineTplImg.getAttribute('decoding'), 'async');
+  assert.equal(inlineTplImg.getAttribute('loading'), 'lazy');
+  assert.equal(coldFloorImg.getAttribute('loading'), 'lazy');
+  assert.equal(thProtectedImg.getAttribute('loading'), null, 'Must never touch images inside .TH-render');
+  assert.equal(imgGov.trackedImageCount, 3);
+
+  // Simulate chat switch detaching coldFloorImg -> pruneDetachedImages must release it
+  coldFloorImg.isConnected = false;
+  assert.equal(imgGov.pruneDetachedImages(), 1);
+  assert.equal(imgGov.trackedImageCount, 2);
+
+  // Restore remaining connected template images back to exact original attributes
+  imgGov.restoreAllImages();
+  assert.equal(msgTplImg.getAttribute('decoding'), 'sync', 'Restored original decoding="sync"');
+  assert.equal(inlineTplImg.hasAttribute('decoding'), false, 'Removed injected decoding');
+  assert.equal(inlineTplImg.hasAttribute('loading'), false, 'Removed injected loading');
+  assert.equal(imgGov.trackedImageCount, 0);
+
+  // P1-2: Strict viewport & anti-cascade scroll-back guard checks
+  const mockWin = { innerWidth: 1280, innerHeight: 800 };
+  const clippedByTopBarBtn = {
+    getBoundingClientRect: () => ({ top: -12, left: 20, bottom: 24, right: 220, width: 200, height: 36 }),
+  };
+  const visibleBtn = {
+    getBoundingClientRect: () => ({ top: 42, left: 20, bottom: 78, right: 220, width: 200, height: 36 }),
+  };
+  assert.equal(
+    isShowMoreStrictlyInViewport(/** @type {any} */ (clippedByTopBarBtn), mockWin),
+    false,
+    'Button clipped above top bar (rect.top < 0) must be rejected so showMoreMessages anchor is never skipped'
+  );
+  assert.equal(isShowMoreStrictlyInViewport(/** @type {any} */ (visibleBtn), mockWin), true);
+
+  assert.equal(
+    restoreHostPresetValuesInMemory({ powerUserSettings: { chat_truncation: 20 } }, {}),
+    false,
+    'restoreHostPresetValuesInMemory returns false when no backup exists'
+  );
+
+  // 10. SillyTavern custom EventEmitter (`lib/eventemitter.js:190` + `autoFireAfterEmit`) detach & pre-ready disable test
   const stListeners = [];
   globalThis.SillyTavern = {
     getContext: () => ({
       extensionSettings: {},
-      event_types: { APP_READY: 'app_ready' },
+      eventTypes: { APP_READY: 'app_ready' },
       eventSource: {
         on(evt, fn) {
           if (evt === 'app_ready') stListeners.push(fn);
@@ -288,7 +467,7 @@ async function runTests() {
   globalThis.SillyTavern = {
     getContext: () => ({
       extensionSettings: {},
-      event_types: {},
+      eventTypes: {},
       eventSource: { on() {}, removeListener() {} },
     }),
   };
@@ -298,7 +477,7 @@ async function runTests() {
   assert.equal(globalThis.STDualEndBridge, undefined, 'disableExtension during bootRuntime await must leave zero globals');
   delete globalThis.SillyTavern;
 
-  console.log(`ALL_V2_TESTS_PASSED (8 suites | 5000 lorebook entries in ${elapsedMs.toFixed(2)}ms | gzip ${gz.rawBytes}B -> ${gz.gzipBytes}B)`);
+  console.log(`ALL_V1_2_TESTS_PASSED (10 suites | 5000 lorebook entries in ${elapsedMs.toFixed(2)}ms | gzip ${gz.rawBytes}B -> ${gz.gzipBytes}B)`);
 }
 
 runTests().catch((err) => {

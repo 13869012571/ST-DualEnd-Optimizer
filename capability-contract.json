@@ -45,7 +45,21 @@
       "owner": "tavern-helper",
       "symbol": "window.TavernHelper",
       "required": false,
-      "fallback": "Skips TavernHelper render-depth telemetry when JS-Slash-Runner is not installed."
+      "fallback": "Skips TavernHelper render-depth telemetry and preset depth tuning when JS-Slash-Runner is not installed."
+    },
+    {
+      "id": "power-user-settings",
+      "owner": "sillytavern",
+      "symbol": "SillyTavern.getContext.powerUserSettings",
+      "required": false,
+      "fallback": "Skips one-click chat_truncation first-screen floor preset tuning if powerUserSettings is unavailable."
+    },
+    {
+      "id": "save-settings-debounced",
+      "owner": "sillytavern",
+      "symbol": "SillyTavern.getContext.saveSettingsDebounced",
+      "required": false,
+      "fallback": "Keeps runtime optimizations active in memory without persisting preset updates to disk."
     }
   ]
 }

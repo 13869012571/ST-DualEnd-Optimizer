@@ -315,11 +315,23 @@ export class DualEndCompatBridge {
       ctx.extensionSettings?.tavern_helper?.iframe_render?.depth ??
       ctx.extensionSettings?.tavern_helper?.render?.depth ??
       null;
+    const chatTruncation =
+      typeof ctx.powerUserSettings?.chat_truncation === 'number'
+        ? ctx.powerUserSettings.chat_truncation
+        : null;
+    const chars = Array.isArray(ctx.characters) ? ctx.characters : [];
+    const characterCount = chars.length;
+    const shallowCharacterCount = chars.filter((c) => c?.shallow === true).length;
+    const lazyLoadActive = characterCount > 1 ? shallowCharacterCount > 0 : null;
     return {
       oaiBytes,
       extBytes,
       thPresetBytes,
       thRenderDepth,
+      chatTruncation,
+      characterCount,
+      shallowCharacterCount,
+      lazyLoadActive,
       totalEstimatedBytes: oaiBytes + extBytes,
     };
   }

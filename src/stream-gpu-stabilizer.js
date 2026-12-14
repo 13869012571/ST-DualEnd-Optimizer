@@ -72,7 +72,7 @@ export class StreamAndGpuStabilizer {
   install(ctx, cleanup) {
     this.syncBodyClasses();
 
-    const ev = ctx.event_types || {};
+    const ev = ctx.eventTypes || ctx.event_types || {};
     if (ev.GENERATION_STARTED) {
       cleanup.listenEvent(ctx.eventSource, ev.GENERATION_STARTED, (type, _opts, dryRun) => {
         this._onStreamStart(type, dryRun);
