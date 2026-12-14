@@ -1,5 +1,5 @@
 /**
- * ST-DualEnd-Optimizer v1.5.0 (星枢 · 酒馆双端兼容与性能优化引擎)
+ * ST-DualEnd-Optimizer v1.5.1 (星枢 · 酒馆双端兼容与性能优化引擎)
  * Pure Host-Compatible Browser-side SillyTavern UI Extension for Local (Windows/macOS) & Cloud (Linux + BaiBaoKu) parity.
  *
  * Lifecycle Contract (`sillytavern-extension-dev`):
@@ -73,6 +73,45 @@ let lifecycleEpoch = 0;
 let detachAppReadyFn = null;
 /** @type {any} */
 let pendingBootTimer = 0;
+/** @type {boolean} */
+let hasShownBaiBaoKuAlertThisSession = false;
+/** @type {(() => void) | null} */
+let refreshMountedDiagnosticsFn = null;
+
+/**
+ * Emit proactive `toastr.warning` (at most once per browser session for background probes; always on manual click)
+ * when server-side `BaiBaoKu` degrades (`driver.available !== true`) or regresses offline (`404` after prior online),
+ * preventing silent unnoticed `ST-BaiBai-Book` fallback (`store.ts:315`).
+ * @param {any} diag
+ * @param {{ isManual?: boolean }} [options]
+ */
+function maybeNotifyBaiBaoKuHealthAlert(diag, { isManual = false } = {}) {
+  if (!diag || !getSettings().enabled) return;
+  if (diag.baibaokuState === 'degraded') {
+    if (isManual || !hasShownBaiBaoKuAlertThisSession) {
+      hasShownBaiBaoKuAlertThisSession = true;
+      globalThis.toastr?.warning?.(
+        `检测到服务端 BaiBaoKu 驱动异常（${diag.baibaokuError || 'driver 不可用'}），柏宝书跨设备向量记忆已静默退化为单机浏览器模式，请检查服务端插件与 Node 依赖。`,
+        '星枢 · 柏宝库健康告警',
+        { timeOut: 9000 }
+      );
+    }
+  } else if (diag.baibaokuState === 'regression_offline') {
+    if (isManual || !hasShownBaiBaoKuAlertThisSession) {
+      hasShownBaiBaoKuAlertThisSession = true;
+      globalThis.toastr?.warning?.(
+        '此站点曾启用服务端 BaiBaoKu，但当前 /api/plugins/baibaoku/v1/status 返回 404 未挂载！柏宝书跨设备向量记忆已静默退化，请检查 config.yaml enableServerPlugins 与 plugins/baibaoku。',
+        '星枢 · 柏宝库掉线告警',
+        { timeOut: 9000 }
+      );
+    }
+  } else if (isManual && diag.baibaokuState === 'online') {
+    globalThis.toastr?.success?.(
+      `已确认服务端 BaiBaoKu (${diag.baibaokuVersion || 'v1'}) 与向量驱动 (${diag.baibaokuDriverName || 'ready'}) 在线就绪`,
+      '星枢 · 柏宝库在线'
+    );
+  }
+}
 
 /** @type {DualEndCompatBridge | null} */
 let bridgeInstance = null;
@@ -342,6 +381,7 @@ function mountSettingsUi(cleanup, { preserveOpen = false } = {}) {
           <button type="button" class="st-deo-btn" id="st-deo-restore-fast" hidden>↩ 还原套用前宿主原值</button>
           <button type="button" class="st-deo-btn" id="st-deo-open-wb">📖 打开巨型世界书速查台</button>
           <button type="button" class="st-deo-btn" id="st-deo-probe-bbk">☁ 探测云端 BaiBaoKu 插件</button>
+          <button type="button" class="st-deo-btn" id="st-deo-reset-bbk-baseline" hidden>🔕 重置柏宝库告警基线</button>
           <button type="button" class="st-deo-btn" id="st-deo-clear-char-cache">🗑 清空本机角色缓存</button>
           <button type="button" class="st-deo-btn" id="st-deo-fix-wip" hidden>🛡 重置世界书分页为安全值(25)</button>
           <button type="button" class="st-deo-btn" id="st-deo-refresh-diag">🔄 刷新诊断</button>
@@ -390,11 +430,28 @@ function mountSettingsUi(cleanup, { preserveOpen = false } = {}) {
       restoreBtn.hidden = !hasBackup;
     }
 
-    let endLabel = '💻 本地/标准态（默认零 404 静默模式 · 使用 IndexedDB 独立存储桥）';
-    if (diag.baibaokuOnline) {
-      endLabel = `☁ 云端增强态（已确认 BaiBaoKu ${escapeHtml(diag.baibaokuVersion || 'online')} 在线）`;
-    } else if (diag.baibaokuProbedAt) {
-      endLabel = '💻 本地独立态（已探测未装 BaiBaoKu · 使用 IndexedDB 独立存储桥）';
+    const resetBbkBtn = /** @type {HTMLButtonElement | null} */ (wrapper.querySelector('#st-deo-reset-bbk-baseline'));
+    if (resetBbkBtn) {
+      resetBbkBtn.hidden = diag.baibaokuState !== 'regression_offline';
+    }
+
+    let endLabel = '💻 本地/标准态（本机回环零 404 静默模式 · 使用 IndexedDB 独立存储桥）';
+    if (diag.baibaokuState === 'online' || diag.baibaokuOnline) {
+      endLabel = `<span style="color:#34d399;">☁ 云端增强态（已确认 BaiBaoKu ${escapeHtml(diag.baibaokuVersion || 'v1')} 在线 · 向量驱动 ${escapeHtml(diag.baibaokuDriverName || 'ready')}）</span>`;
+    } else if (diag.baibaokuState === 'degraded') {
+      endLabel = `<span style="color:#f87171;font-weight:600;">🔴 BaiBaoKu 后端异常（插件已挂载但向量驱动不可用：${escapeHtml(diag.baibaokuError || 'driver_unavailable')} · 柏宝书已静默降级单机模式）</span>`;
+    } else if (diag.baibaokuState === 'regression_offline') {
+      endLabel = `<span style="color:#f87171;font-weight:600;">🔴 BaiBaoKu 回归掉线告警（此前在线但当前 /v1/status 返回 404 · 柏宝书跨端向量已静默降级，请核查 enableServerPlugins；若系主动卸载可点下方重置告警基线）</span>`;
+    } else if (diag.baibaokuState === 'transient') {
+      endLabel = `<span style="color:#fbbf24;">⏳ 状态待复核（登录态未就绪或网关瞬断：${escapeHtml(diag.baibaokuError || 'transient')} · 未写负缓存，可稍后手动重探）</span>`;
+    } else if (diag.baibaokuState === 'not_installed') {
+      if (!diag.isLoopback && diag.peerExtensions.baibaiBook) {
+        endLabel = `<span style="color:#fbbf24;">☁ 远端标准态（检测到柏宝书运行中但未挂载服务端 BaiBaoKu · 当前走浏览器本地 IndexedDB 降级存储）</span>`;
+      } else {
+        endLabel = '💻 本地独立态（已确认未挂载服务端 BaiBaoKu · 使用浏览器 IndexedDB 独立存储桥）';
+      }
+    } else if (!diag.isLoopback) {
+      endLabel = '☁ 远端运行态（使用 IndexedDB 独立存储桥 · 闲时自动巡检 BaiBaoKu 状态）';
     }
 
     const peers = Object.entries(diag.peerExtensions)
@@ -588,7 +645,22 @@ function mountSettingsUi(cleanup, { preserveOpen = false } = {}) {
     const btn = /** @type {HTMLButtonElement | null} */ (wrapper.querySelector('#st-deo-probe-bbk'));
     if (btn) btn.disabled = true;
     try {
-      await bridgeInstance?.probeEnvironment({ manualNetworkProbe: true });
+      const diag = await bridgeInstance?.probeEnvironment({ manualNetworkProbe: true });
+      if (!wrapper.isConnected || activeCleanup !== cleanup) return;
+      refreshDiagnosticsCard();
+      maybeNotifyBaiBaoKuHealthAlert(diag, { isManual: true });
+    } finally {
+      if (btn && btn.isConnected) btn.disabled = false;
+    }
+  });
+
+  wrapper.querySelector('#st-deo-reset-bbk-baseline')?.addEventListener('click', async () => {
+    const btn = /** @type {HTMLButtonElement | null} */ (wrapper.querySelector('#st-deo-reset-bbk-baseline'));
+    if (btn) btn.disabled = true;
+    try {
+      await bridgeInstance?.resetBaiBaoKuAlertBaseline();
+      if (!wrapper.isConnected || activeCleanup !== cleanup) return;
+      globalThis.toastr?.info?.('已重置此站点的 BaiBaoKu 掉线告警基线', '星枢 · 柏宝库哨兵');
       refreshDiagnosticsCard();
     } finally {
       if (btn && btn.isConnected) btn.disabled = false;
@@ -625,7 +697,7 @@ function mountSettingsUi(cleanup, { preserveOpen = false } = {}) {
     if (typeof Blob !== 'function' || typeof URL?.createObjectURL !== 'function') return;
     const payload = {
       schema: EXTENSION_NAMESPACE,
-      version: '1.5.0',
+      version: '1.5.1',
       exportedAt: new Date().toISOString(),
       settings: pickExportableSettings(getSettings()),
     };
@@ -668,6 +740,10 @@ function mountSettingsUi(cleanup, { preserveOpen = false } = {}) {
     }
   });
 
+  refreshMountedDiagnosticsFn = () => refreshDiagnosticsCard();
+  cleanup.add('clear-mounted-diagnostics-hook', () => {
+    refreshMountedDiagnosticsFn = null;
+  });
   refreshDiagnosticsCard({ includeHeavyJson: preserveOpen, forceRefreshHeavy: preserveOpen });
 }
 
@@ -719,6 +795,8 @@ export async function bootRuntime() {
   wbInspector.install(ctx, cleanup);
   quickBar.install(cleanup);
 
+  cleanup.add('cancel-baibaoku-probe', () => bridge.cancelActiveProbe());
+
   if (typeof globalThis !== 'undefined') {
     globalThis.STDualEndBridge = {
       kvGet: (ns, k) => bridgeInstance?.kvGet(ns, k),
@@ -726,6 +804,7 @@ export async function bootRuntime() {
       kvRemove: (ns, k) => bridgeInstance?.kvRemove(ns, k),
       getDiagnostics: () => bridgeInstance?.getDiagnostics(),
       probeBaiBaoKu: () => bridgeInstance?.probeEnvironment({ manualNetworkProbe: true }),
+      resetBaiBaoKuBaseline: () => bridgeInstance?.resetBaiBaoKuAlertBaseline(),
       openFastWorldbook: (name) => wbInspectorInstance?.openModal(name),
       applyFastLoadPreset: () => loadGovernorInstance?.applyFastLoadPreset(),
       restoreFastLoadPreset: () => loadGovernorInstance?.restoreFastLoadPreset(),
@@ -745,6 +824,19 @@ export async function bootRuntime() {
     return;
   }
   mountSettingsUi(cleanup);
+
+  // `+1200ms` post-boot idle sentinel (`loading_order: 15 < ST-BaiBai-Book loading_order: 100`):
+  // Re-samples live `baibaiBook` runtime markers after late extensions mount; strictly silent on loopback (`localhost`/`127.0.0.1`).
+  const bbkAutoTimer = setTimeout(async () => {
+    if (myEpoch !== lifecycleEpoch || !booted || explicitlyDisabled || activeCleanup !== cleanup) return;
+    if (!getSettings().enabled) return;
+    const diag = await bridge.probeEnvironment({ autoBackgroundProbe: true });
+    if (myEpoch !== lifecycleEpoch || !booted || explicitlyDisabled || activeCleanup !== cleanup) return;
+    if (!getSettings().enabled) return;
+    refreshMountedDiagnosticsFn?.();
+    maybeNotifyBaiBaoKuHealthAlert(diag, { isManual: false });
+  }, 1200);
+  cleanup.add('clear-baibaoku-auto-timer', () => clearTimeout(bbkAutoTimer));
 }
 
 /**
@@ -842,6 +934,7 @@ export async function cleanExtension() {
       ctx.saveSettingsDebounced();
     }
   }
+  hasShownBaiBaoKuAlertThisSession = false;
   await destroyLocalIdb();
 }
 

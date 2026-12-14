@@ -24,6 +24,8 @@ import {
   estimateJsonBytes,
   formatBytes,
   idbGetRaw,
+  isLoopbackHost,
+  PROBE_CACHE_KEY,
   verifyBaiBaoKuResponse,
 } from '../src/compat-bridge.js';
 import {
@@ -195,20 +197,43 @@ async function runTests() {
   assert.equal(streamStab._skipCurrentGen, false);
   streamStab._onStreamEnd();
 
-  // 6. Strict BaiBaoKu probe validator & lazyLoadCharacters + streamingFps telemetry
-  assert.equal((await verifyBaiBaoKuResponse(new Response('Unauthorized', { status: 401 }))).online, false);
-  assert.equal((await verifyBaiBaoKuResponse(new Response('Method Not Allowed', { status: 405 }))).online, false);
+  // 6. Strict BaiBaoKu `/v1/status` four-state validator (`ST-BaiBai-Book` `driver.available === true` parity) & telemetry
+  assert.equal((await verifyBaiBaoKuResponse(new Response('Unauthorized', { status: 401 }))).status, 'transient');
+  assert.equal((await verifyBaiBaoKuResponse({ status: 0, type: 'opaqueredirect', redirected: false, headers: new Headers() })).status, 'transient');
+  assert.equal((await verifyBaiBaoKuResponse(new Response('Not Found', { status: 404 }))).status, 'not_found');
   assert.equal(
-    (await verifyBaiBaoKuResponse(new Response('<html>ok</html>', { status: 200, headers: { 'Content-Type': 'text/html' } }))).online,
-    false
+    (await verifyBaiBaoKuResponse(new Response('<html>502 Bad Gateway</html>', { status: 502, headers: { 'Content-Type': 'text/html' } }))).status,
+    'transient'
   );
-  const okBbk = await verifyBaiBaoKuResponse(
-    new Response(JSON.stringify({ ok: true, version: '0.7.5' }), {
+  // `[P1-1]` `{ ok: true, data: {} }` missing `driver.available === true` MUST be classified as `degraded`, never `online`!
+  const missingDriverBbk = await verifyBaiBaoKuResponse(
+    new Response(JSON.stringify({ ok: true, version: '0.7.5', data: {} }), {
       status: 200,
       headers: { 'Content-Type': 'application/json; charset=utf-8' },
     })
   );
-  assert.deepEqual(okBbk, { online: true, version: '0.7.5' });
+  assert.equal(missingDriverBbk.online, false);
+  assert.equal(missingDriverBbk.status, 'degraded');
+
+  const okBbk = await verifyBaiBaoKuResponse(
+    new Response(
+      JSON.stringify({
+        ok: true,
+        data: { version: '0.7.5', driver: { available: true, name: 'better-sqlite3' } },
+      }),
+      {
+        status: 200,
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      }
+    )
+  );
+  assert.deepEqual(okBbk, {
+    online: true,
+    status: 'online',
+    version: '0.7.5',
+    driverName: 'better-sqlite3',
+    reason: null,
+  });
 
   const mockDiagBridge = new DualEndCompatBridge(() => ({
     chatCompletionSettings: { temp: 1, prompts: 'p'.repeat(4096) },
@@ -1453,9 +1478,150 @@ async function runTests() {
   const multiMbDecomp = await gunzipToArrayBufferSafe(multiMbPrefix.prefixGzipBytes, 3000);
   assert.ok(multiMbDecomp && multiMbDecomp.byteLength > 2_500_000, 'Multi-MB character card prefix gunzip roundtrip intact');
 
+  // 15. v1.5.1 Four-State BaiBaoKu Health Sentinel, Loopback Priority, Transient Non-Poisoning,
+  //     24h Negative Cache + Manual Bypass, Regression Alert + Baseline Reset, & +1200ms Lifecycle Cancellation
+  assert.equal(isLoopbackHost('localhost'), true);
+  assert.equal(isLoopbackHost('dev.localhost'), true);
+  assert.equal(isLoopbackHost('127.0.0.1'), true);
+  assert.equal(isLoopbackHost('[::1]'), true);
+  assert.equal(isLoopbackHost('::1'), true);
+  assert.equal(isLoopbackHost('111.229.209.136'), false);
+  assert.equal(isLoopbackHost('tavern.example.com'), false);
+
+  let bbkFetchHits = 0;
+  let bbkMockMode = '404';
+  const mockBbkFetch = async (url, opts) => {
+    assert.equal(url, '/api/plugins/baibaoku/v1/status', 'Must probe real /api/plugins/baibaoku/v1/status endpoint');
+    assert.equal(opts.redirect, 'manual');
+    assert.equal(opts.cache, 'no-store');
+    bbkFetchHits += 1;
+    if (bbkMockMode === 'online') {
+      return new Response(
+        JSON.stringify({ ok: true, data: { version: '0.7.5', driver: { available: true, name: 'sqlite-vec' } } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (bbkMockMode === 'degraded') {
+      return new Response(
+        JSON.stringify({ ok: true, data: { version: '0.7.5', driver: { available: false, error: 'ERR_DLOPEN_FAILED' } } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (bbkMockMode === '502_html') {
+      return new Response('<html>502 Bad Gateway</html>', { status: 502, headers: { 'Content-Type': 'text/html' } });
+    }
+    if (bbkMockMode === '302_redirect') {
+      return /** @type {any} */ ({ status: 0, type: 'opaqueredirect', redirected: false, headers: new Headers() });
+    }
+    return new Response('Not Found', { status: 404 });
+  };
+
+  // 15a. `[P1-3]` Stale `extensionSettings.baibai_book` residue WITHOUT live `bbs_generateInterceptor` / DOM host
+  //      MUST NOT mark `baibaiBook: true` and MUST NOT trigger automatic network probing on remote hosts!
+  const staleResidueBridge = new DualEndCompatBridge(
+    () => ({ extensionSettings: { baibai_book: { enabled: false } } }),
+    { hostnameOverride: '111.229.209.136', fetchFn: mockBbkFetch, winOverride: {}, docOverride: null }
+  );
+  await staleResidueBridge.probeEnvironment({ autoBackgroundProbe: true });
+  assert.equal(staleResidueBridge.peerExtensions.baibaiBook, false, '[P1-3] Stale extensionSettings.baibai_book must NOT false-positive');
+  assert.equal(bbkFetchHits, 0, '[P1-3] Remote host without live BaiBaiBook must NOT auto-probe');
+
+  // 15b. Remote Cloud host WITH live `bbs_generateInterceptor`:
+  //      - First test `502_html` & `302_redirect` -> `transient` state, ZERO 24h negative-cache poisoning!
+  const cloudWin = { bbs_generateInterceptor: () => {} };
+  const cloudBridge = new DualEndCompatBridge(
+    () => ({ extensionSettings: {} }),
+    { hostnameOverride: '111.229.209.136', fetchFn: mockBbkFetch, winOverride: cloudWin, docOverride: null }
+  );
+  await cloudBridge.kvSet('__meta__', 'baibaoku_probe_v2', { online: false, probedAt: '2026-12-14T00:00:00Z' });
+  bbkMockMode = '502_html';
+  await cloudBridge.probeEnvironment({ autoBackgroundProbe: true });
+  assert.equal(bbkFetchHits, 1);
+  assert.equal(cloudBridge.baibaokuState, 'transient', '[P1-2] 502 HTML classified as transient');
+  assert.equal(await cloudBridge.kvGet('__meta__', PROBE_CACHE_KEY), null, '[P1-2] Transient 502 must NOT write negative cache');
+
+  bbkMockMode = '302_redirect';
+  await cloudBridge.probeEnvironment({ autoBackgroundProbe: true });
+  assert.equal(bbkFetchHits, 2, '[P1-2] Next auto-probe still runs because transient did not write 24h negative cache');
+  assert.equal(cloudBridge.baibaokuState, 'transient');
+
+  // 15c. Genuine `404` when never online -> writes 24h `not_installed` negative cache (skips 2nd auto-probe),
+  //      AND manual probe (`manualNetworkProbe: true`) bypasses 24h negative cache!
+  bbkMockMode = '404';
+  await cloudBridge.probeEnvironment({ autoBackgroundProbe: true });
+  assert.equal(bbkFetchHits, 3);
+  assert.equal(cloudBridge.baibaokuState, 'not_installed');
+  assert.equal(await cloudBridge.kvGet('__meta__', 'baibaoku_probe_v2'), null, 'Legacy v2 dirty cache purged');
+  await cloudBridge.probeEnvironment({ autoBackgroundProbe: true });
+  assert.equal(bbkFetchHits, 3, '24h not_installed negative cache prevented redundant auto-probe 404');
+
+  // User installs `sillytavern-baibaoku` and clicks `#st-deo-probe-bbk` (`manualNetworkProbe: true`) -> bypasses 24h cache!
+  bbkMockMode = 'online';
+  const onlineDiag = await cloudBridge.probeEnvironment({ manualNetworkProbe: true });
+  assert.equal(bbkFetchHits, 4, '[P1-2] Manual probe bypassed 24h negative cache');
+  assert.equal(onlineDiag.baibaokuOnline, true);
+  assert.equal(onlineDiag.baibaokuState, 'online');
+  assert.equal(onlineDiag.baibaokuVersion, '0.7.5');
+  assert.equal(onlineDiag.baibaokuDriverName, 'sqlite-vec');
+  assert.equal(onlineDiag.everConfirmedOnline, true);
+
+  // 15d. Driver crash (`available: false`) -> `degraded` state!
+  bbkMockMode = 'degraded';
+  const degradedDiag = await cloudBridge.probeEnvironment({ autoBackgroundProbe: true });
+  assert.equal(degradedDiag.baibaokuOnline, false);
+  assert.equal(degradedDiag.baibaokuState, 'degraded');
+  assert.equal(degradedDiag.baibaokuError, 'ERR_DLOPEN_FAILED');
+  assert.equal(degradedDiag.everConfirmedOnline, true, 'everConfirmedOnline baseline preserved across driver failure');
+
+  // 15e. Transient 302 redirect while `everConfirmedOnline === true` -> MUST NOT false-alarm `regression_offline`!
+  bbkMockMode = '302_redirect';
+  const transientAfterOnline = await cloudBridge.probeEnvironment({ autoBackgroundProbe: true });
+  assert.equal(transientAfterOnline.baibaokuState, 'transient', '[P1-2] SSO redirect must NOT trigger regression_offline');
+
+  // 15f. Server update resets `enableServerPlugins: false` -> `/v1/status` returns `404` -> triggers `regression_offline`,
+  //      and `resetBaiBaoKuAlertBaseline()` clears the alarm cleanly!
+  bbkMockMode = '404';
+  const regressedDiag = await cloudBridge.probeEnvironment({ autoBackgroundProbe: true });
+  assert.equal(regressedDiag.baibaokuState, 'regression_offline');
+  assert.equal(regressedDiag.everConfirmedOnline, true);
+
+  // `[P2-1]` Loopback (`127.0.0.1`) strictly outranks `everConfirmedOnline === true` on automatic background probes!
+  const hitsBeforeLoopback = bbkFetchHits;
+  const localLoopbackBridge = new DualEndCompatBridge(
+    () => ({ extensionSettings: {} }),
+    { hostnameOverride: '127.0.0.1', fetchFn: mockBbkFetch, winOverride: cloudWin, docOverride: null }
+  );
+  await localLoopbackBridge.probeEnvironment({ autoBackgroundProbe: true });
+  assert.equal(bbkFetchHits, hitsBeforeLoopback, '[P2-1] Loopback 127.0.0.1 never auto-probes even when everConfirmedOnline=true in IDB');
+
+  const afterResetDiag = await cloudBridge.resetBaiBaoKuAlertBaseline();
+  assert.equal(afterResetDiag.everConfirmedOnline, false);
+  assert.equal(afterResetDiag.baibaokuState, 'not_installed');
+
+  // 15g. `bootRuntime()` + immediate `disableExtension()` cancels the `+1200ms` sentinel timer cleanly
+  let strayBootProbes = 0;
+  const origGlobalFetch = globalThis.fetch;
+  globalThis.fetch = async (u, init) => {
+    if (String(u).includes('/api/plugins/baibaoku/')) strayBootProbes += 1;
+    return origGlobalFetch ? origGlobalFetch(u, init) : new Response('{}', { status: 200 });
+  };
+  globalThis.SillyTavern = {
+    getContext: () => ({
+      extensionSettings: {},
+      eventTypes: {},
+      eventSource: { on() {}, removeListener() {} },
+    }),
+  };
+  await bootRuntime();
+  disableExtension();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(strayBootProbes, 0);
+  delete globalThis.SillyTavern;
+  globalThis.fetch = origGlobalFetch;
+
   delete globalThis.indexedDB;
 
-  console.log(`ALL_V1_5_TESTS_PASSED (14 suites | HEAD-ETag IDB cache + 0-copy streams + 0 backpressure deadlock + 0 layout-thrash | 5000 lorebook entries in ${elapsedMs.toFixed(2)}ms)`);
+  console.log(`ALL_V1_5_1_TESTS_PASSED (15 suites | 4-state BaiBaoKu sentinel + HEAD-ETag IDB cache + 0-copy streams + 0 backpressure deadlock + 0 layout-thrash | 5000 lorebook entries in ${elapsedMs.toFixed(2)}ms)`);
 }
 
 runTests().catch((err) => {

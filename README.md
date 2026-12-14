@@ -44,8 +44,8 @@ https://github.com/13869012571/ST-DualEnd-Optimizer
 6. **`O(N)` 巨型多世界书免卡死虚拟速查台 + 原生编辑器防回滚同步（`src/worldbook-inspector.js`）**
    - 数千条世界书毫秒级按 `[系统]` / `W01` 等前缀分组、全文秒搜并安全切换单条开关。
 
-7. **按需惰性体积审计与零 404 静默本地 ↔ 云端兼容桥（`src/compat-bridge.js`）**
-   - 启动期闭合抽屉零多 MB `JSON.stringify` 序列化阻塞（展开抽屉时按需快速零分配审计并缓存），本地零 404 探测报错，便携配置导出自动剔除本机备份快照与账号作用域 `idbScopeId`。
+7. **按需惰性体积审计、零 404 本机静默与柏宝箱（BaiBaoKu）四态健康哨兵（`src/compat-bridge.js`）**
+   - 启动期闭合抽屉零多 MB `JSON.stringify` 序列化阻塞（展开抽屉时按需快速零分配审计并缓存）；本机回环地址（`localhost` / `127.0.0.1`）严格零自动探测不刷 `404`，非回环云端站点在已启用柏宝书或曾确认在线时于 `APP_READY + 1200ms` 闲时自动核验真实 `GET /api/plugins/baibaoku/v1/status`（严格校验 `ok === true && data.driver.available === true`），一旦检测到服务端向量驱动崩溃（`degraded`）或升级掉线（`regression_offline`），立即主动弹窗并红牌告警，彻底堵死柏宝书静默退化无感知盲区；便携配置导出自动剔除本机备份快照与账号作用域 `idbScopeId`。
 
 8. **按需可选移动端左下悬浮快捷舱（`src/mobile-quickbar.js`）**
    - 桌面端默认关闭零打扰，手机端可按需勾选启用。
