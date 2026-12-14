@@ -1,0 +1,20 @@
+{
+  "display_name": "星枢 · 酒馆双端优化引擎",
+  "loading_order": 15,
+  "js": "index.js",
+  "css": "style.css",
+  "author": "XiaYanchun",
+  "version": "1.0.0",
+  "homePage": "https://github.com/13869012571/ST-DualEnd-Optimizer",
+  "auto_update": true,
+  "minimum_client_version": "1.18.0",
+  "i18n": {
+    "zh-cn": "locales/zh-cn.json"
+  },
+  "hooks": {
+    "activate": "activateExtension",
+    "enable": "enableExtension",
+    "disable": "disableExtension",
+    "clean": "cleanExtension"
+  }
+}

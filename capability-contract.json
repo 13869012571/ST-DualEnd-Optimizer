@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "minimum": {
+    "sillytavern": "1.18.0",
+    "tavernHelper": null
+  },
+  "requirements": [
+    {
+      "id": "host-context",
+      "owner": "sillytavern",
+      "symbol": "SillyTavern.getContext",
+      "required": true,
+      "fallback": null
+    },
+    {
+      "id": "message-formatter-119",
+      "owner": "sillytavern",
+      "symbol": "SillyTavern.getContext.messageFormatter",
+      "required": false,
+      "fallback": "Skips 1.19+ empty <style> pre-DOMPurify cleanup on SillyTavern 1.18.x while keeping all other optimizations active."
+    },
+    {
+      "id": "tavern-helper-runtime",
+      "owner": "tavern-helper",
+      "symbol": "window.TavernHelper",
+      "required": false,
+      "fallback": "Iframe hibernation pool idles gracefully when cards do not mount embedded iframes."
+    }
+  ]
+}
